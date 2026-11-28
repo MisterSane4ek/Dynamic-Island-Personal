@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0-beta.2
+
+- Refined theme card contrast, hardware label readability, clock glow and date contrast.
+- Refined forecast card spacing and icon color; retained navigation and click regions.
+- Hardware progress tracks reuse brush cache.
+- Restored detailed upstream previews and contributor credits, clearly labeled.
+- No intentional changes to worker lifecycle, network logic, or settings schema. Windows build and visual validation pending.
+
+
 ## 2.1.0-beta.1 — development preview
 
 Changes intended to address static-review findings: worker tracking and shutdown, settings access, HTTP response limits and timeouts, image memory locking, File Tray storage limits and DPAPI-protected index, clipboard privacy and expiry, URL checks and city encoding. These changes are not a guarantee that the findings are fully resolved. Windows compilation and runtime validation remain pending.

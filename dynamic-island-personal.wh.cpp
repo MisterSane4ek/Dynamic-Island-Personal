@@ -2,7 +2,7 @@
 // @id              dynamic-island-personal
 // @name            Dynamic Island for Windows (Personal)
 // @description     Personal edition: dashboard, media, network, forecast, disks, quick tools, and existing Dynamic Island activities.
-// @version         2.1.0-beta.1
+// @version         2.1.0-beta.2
 // @author          Himanshu
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
@@ -12,9 +12,22 @@
 
 // ==WindhawkModReadme==
 /*
-# Dynamic Island for Windows
+# Dynamic Island Personal
 
-A fluid, living overlay inspired by Apple's Dynamic Island, bringing a beautiful, highly-responsive UI to your Windows desktop. Built natively with hardware-accelerated Direct2D rendering for a buttery-smooth 60 FPS experience.
+An unofficial personal edition of [Dynamic Island for Windows](https://github.com/devcode90/Dynamic-Island-for-Windows) by Himanshu and upstream contributors. Native Direct2D desktop overlay for Windhawk.
+
+**Development preview — 2.1.0 Beta 2.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+
+## Personal edition additions
+
+- Draggable island (Alt + left mouse button), saved position and reset.
+- Aggregate disk usage, individual drives, network and heuristic VPN/proxy indicators.
+- Three-day forecast, quick tools, timer, stopwatch, application shortcuts and opt-in clipboard history.
+- GPU temperature when supported by the graphics driver.
+- Refined card contrast, text fitting, weather forecast spacing and hardware monitor presentation.
+- Security and stability changes inherited from Beta 1; see the repository documentation.
+
+## Upstream design previews
 
 ![Dynamic Island running on the desktop](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/desktop.png)
 
@@ -43,15 +56,15 @@ The Dynamic Island intelligently expands to display context-aware dashboards. Yo
 
 ## ✨ Core Features
 
-- **Hardware Privacy Indicators:** A pulsing orange dot appears when your microphone is active, and a green dot when your camera is in use. Rate-limited polling ensures absolutely no CPU drain.
+- **Hardware Privacy Indicators:** A pulsing orange dot appears when your microphone is active, and a green dot when your camera is in use. Polling is rate-limited.
 - **High-Res Clipboard & Notifications:** Instantly see what you copied or your latest Windows notifications, featuring crisp, high-fidelity 64px app icons extracted directly from system executables.
-- **360Hz+ Dynamic Fluid Animations:** Ultra-smooth resizing and splitting with native support for high refresh rate monitors (up to 360Hz/500Hz+) and zero idle CPU drain.
+- **360Hz+ Dynamic Fluid Animations:** Ultra-smooth resizing and splitting with native support for high refresh rate monitors (up to 360Hz/500Hz+) with reduced work while idle.
 - **Eight Curated Themes:** Obsidian, Graphite, Slate, Nord, Evergreen, Espresso, Plum and a light Porcelain, all switchable from the right-click menu's Theme submenu — or dial in your exact hex colors.
 - **Clean Flat Material:** Surfaces are built from soft downward depth shading, a drop shadow, and an accent wash tinted live from your album art. No rim lighting, no glass highlights, no outlined cards — nothing traces a bright line along an edge.
 - **Real Blur & Acrylic Backdrop:** Optionally paint genuine Windows blur or frosted acrylic behind the island so your desktop shows through it, exactly like the system's own surfaces. Requires Windows' **Transparency effects** to be turned on (see Usage & Settings below).
 - **Translucent Backgrounds:** Hex colors accept an alpha channel (`#RRGGBBAA`), so you can make the island see-through while keeping text and icons perfectly crisp.
 - **Your Language:** The island's own labels follow your Windows display language across 12 languages, or you can pick one explicitly.
-- **File Tray:** Drag any file onto the island to park it on a shelf, then click to open it. You can now drag files back out into any folder or app, and remove them one by one. The island itself only references files, it never copies or moves them.
+- **File Tray:** Drag any file onto the island to park it on a shelf, then click to open it. You can now drag files back out into any folder or app, and remove them one by one. Ordinary files are referenced; virtual files may be copied into bounded local storage.
 - **Lyrics on the Collapsed Island:** Switch on "Show lyrics on collapsed island" from the right-click menu and the pill widens to show the current line as it's sung, sliding in with every new line. When there are no synced lyrics it shows the song title instead.
 - **Song Recognition (Shazam):** Identify any track playing on your desktop in seconds — the island listens to your system audio and displays the song title, artist, and cover art with zero API keys required.
 - **Quick Lookup:** Once enabled under Modules, press **Ctrl+Alt+Space** to open a search box right on the island. Type a word or phrase, press Enter, and get a definition or a short summary. Your clipboard text and recent searches are one click away.
@@ -98,6 +111,8 @@ The Dynamic Island intelligently expands to display context-aware dashboards. Yo
 - Suggestions for UI/UX or new integrations are always welcome.
 
 ### Credits
+- **[Himanshu (devcode90)](https://github.com/devcode90)**: Original project.
+- **MisterSane4ek**: Personal edition maintenance and AI-assisted modifications.
 - **[Sarthak Singh (sarthakaksh) @GitHub](https://github.com/sarthakaksh)**: Major feature overhaul including smoothing animations, right-click focus timer, strip mode, lyrics for songs, song recognition (Shazam) , quick lookup, Cross-Source Media Switching, hover clock, robust media controls, zero-CPU instant hide shortcut, Bluetooth battery integration, image clipboard thumbnails, and full-screen autohide fixes.
 - **[ciizerr @GitHub](https://github.com/ciizerr)**: Improved the UI by refining layout alignment, fixing dashboard scaling, and enhancing calendar and weather module integration.
 - **[ChrisSch-dev @GitHub](https://github.com/ChrisSch-dev)**: Added album title support, word wrapping for weather descriptions, sleep resume fixes, and various performance/movement stability improvements.
@@ -14375,8 +14390,8 @@ class Renderer {
         // Cards carry a slightly stronger fill than before. They used to be
         // outlined with a hairline ring, and losing that ring is what the fill
         // now has to compensate for so a card still reads as a distinct surface.
-        t.raised = WithAlpha(lift, onDark ? 0.085f : 0.062f);
-        t.raisedStrong = WithAlpha(lift, onDark ? 0.150f : 0.105f);
+        t.raised = WithAlpha(lift, onDark ? 0.115f : 0.075f);
+        t.raisedStrong = WithAlpha(lift, onDark ? 0.19f : 0.125f);
         t.hairline = WithAlpha(lift, onDark ? 0.100f : 0.085f);
         t.shadow = WithAlpha(black, 0.55f);
 
@@ -16051,7 +16066,7 @@ class Renderer {
             const float cardTop = gridTop + static_cast<float>(row) * (rowH + rowGap);
             const D2D1_RECT_F card = D2D1::RectF(cardLeft, cardTop, cardLeft + colW, cardTop + rowH);
 
-            DrawCard(card, 9.0f * scale);
+            DrawCard(card, 10.0f * scale);
 
             const bool hasBar = m.fraction >= 0.0f;
             const D2D1_COLOR_F tint = hasBar ? LoadStateColor(m.fraction) : material_.accent;
@@ -16072,11 +16087,11 @@ class Renderer {
             if (smallTextFormat_) {
                 smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                mutedBrush_->SetOpacity(0.88f);
+                textBrush_->SetOpacity(0.72f);
                 target_->DrawTextW(m.label, static_cast<UINT32>(wcslen(m.label)), smallTextFormat_.Get(),
                                    D2D1::RectF(textLeft, card.top + 2.0f * scale,
                                                textRight, card.top + 15.0f * scale),
-                                   mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                   textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             }
 
@@ -16096,9 +16111,8 @@ class Renderer {
             if (hasBar) {
                 const D2D1_RECT_F track = D2D1::RectF(textLeft, card.bottom - 6.0f * scale,
                                                       textRight, card.bottom - 3.5f * scale);
-                ComPtr<ID2D1SolidColorBrush> trackBrush;
-                if (SUCCEEDED(target_->CreateSolidColorBrush(material_.raisedStrong, &trackBrush)) && trackBrush) {
-                    target_->FillRoundedRectangle(D2D1::RoundedRect(track, 1.25f * scale, 1.25f * scale), trackBrush.Get());
+                if (ID2D1SolidColorBrush* trackBrush = AcquireBrush(material_.raisedStrong)) {
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(track, 1.25f * scale, 1.25f * scale), trackBrush);
                 }
 
                 const float span = (track.right - track.left) * m.fraction;
@@ -16713,7 +16727,7 @@ class Renderer {
         if (settings.clockAccentGlow) {
             D2D1_COLOR_F accentColor = accentBrush_ ? accentBrush_->GetColor() : D2D1::ColorF(0x4cc9f0);
             D2D1_GRADIENT_STOP stops[2] = {
-                {0.0f, D2D1::ColorF(accentColor.r, accentColor.g, accentColor.b, 0.24f)},
+                {0.0f, D2D1::ColorF(accentColor.r, accentColor.g, accentColor.b, 0.13f)},
                 {1.0f, D2D1::ColorF(accentColor.r, accentColor.g, accentColor.b, 0.0f)},
             };
             ComPtr<ID2D1GradientStopCollection> glowStops;
@@ -16765,9 +16779,9 @@ class Renderer {
                                headRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
             const D2D1_RECT_F subRect = D2D1::RectF(rect.left, cy + 22.0f * scale, rect.right, cy + 46.0f * scale);
-            mutedBrush_->SetOpacity(0.85f);
+            textBrush_->SetOpacity(0.74f);
             target_->DrawTextW(subline.c_str(), static_cast<UINT32>(subline.size()), sublineFmt,
-                               subRect, mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                               subRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         textBrush_->SetOpacity(0.98f);
 
@@ -16863,7 +16877,7 @@ class Renderer {
             DWRITE_TEXT_METRICS metrics{};
             auto layout=MakeLineLayout(value,fmt,w,&metrics,true);
             if(!layout) return;
-            textBrush_->SetOpacity(title?0.98f:0.73f);
+            textBrush_->SetOpacity(title?0.98f:0.82f);
             auto bounds=D2D1::RectF(x,y,x+w,y+20);
             target_->PushAxisAlignedClip(bounds,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             target_->DrawTextLayout(D2D1::Point2F(x,y+std::max(0.0f,(20-metrics.height)*0.5f)),layout.Get(),textBrush_.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -16871,7 +16885,7 @@ class Renderer {
         };
         auto tile=[&](float x,float y,float w,const std::wstring& label,const std::wstring& val) {
             DrawCard(D2D1::RectF(x,y,x+w,y+48),10.0f);
-            line(label,x+10,y+3,w-20); line(val,x+10,y+23,w-20,true);
+            line(label,x+12,y+3,w-24); line(val,x+12,y+24,w-24,true);
         };
         float w=(right-left-8)*0.5f;
         if(page==9) {
@@ -16909,19 +16923,19 @@ class Renderer {
                 wchar_t v[48]; swprintf_s(v,L"%d° / %d°%ls",state.weather.dailyLow[i],state.weather.dailyHigh[i],settings.weatherFahrenheit?L"F":L"C");
                 std::wstring label=i==0?PersonalLabel(L"Today",L"Сегодня"):i==1?PersonalLabel(L"Tomorrow",L"Завтра"):PersonalLabel(L"Day 3",L"Послезавтра");
                 const float x=left+i*(cw+8);
-                DrawCard(D2D1::RectF(x,top+38,x+cw,top+119),10);
+                DrawCard(D2D1::RectF(x,top+38,x+cw,top+125),10);
                 line(label,x+7,top+41,cw-14,true);
                 int c=state.weather.dailyCode[i];
                 int wc=c==0?113:c==1||c==2?116:c==3?122:c<=48?248:c>=95?389:((c>=71&&c<=77)||c==85||c==86)?338:296;
-                auto ink=AcquireBrush(WithAlpha(material_.textPrimary,0.9f));
-                if(c>=0 && ink) DrawWeatherIcon(D2D1::Point2F(x+cw*0.5f,top+72),21,WeatherVisualFromCode(wc),ink,ink);
-                line(v,x+7,top+85,cw-14,true);
-                if(state.weather.dailyRain[i]>=0 && state.weather.dailyRain[i]<=100) line(std::wstring(PersonalLabel(L"Rain ",L"Осадки "))+std::to_wstring(state.weather.dailyRain[i])+L"%",x+7,top+101,cw-14);
+                auto ink=AcquireBrush(WithAlpha(material_.accent,0.95f));
+                if(c>=0 && ink) DrawWeatherIcon(D2D1::Point2F(x+cw*0.5f,top+73),24,WeatherVisualFromCode(wc),ink,ink);
+                line(v,x+7,top+87,cw-14,true);
+                if(state.weather.dailyRain[i]>=0 && state.weather.dailyRain[i]<=100) line(std::wstring(PersonalLabel(L"Rain ",L"Осадки "))+std::to_wstring(state.weather.dailyRain[i])+L"%",x+7,top+105,cw-14);
             }
-            line(state.weather.dailyCity,left,top+122,right-left,true);
+            line(state.weather.dailyCity,left,top+129,right-left,true);
             if(state.weather.hasData && NowSeconds()-state.weather.lastUpdated<3600) {
                 std::wstring details=std::wstring(PersonalLabel(L"Wind: ",L"Ветер: "))+state.weather.windSpeed+(settings.weatherFahrenheit?L" mph":L" км/ч")+L"   "+PersonalLabel(L"Humidity: ",L"Влажность: ")+state.weather.humidity+L"%";
-                line(details,left,top+145,right-left-20);
+                line(details,left,top+151,right-left-20);
             }
         } else if(page==10) {
             line(PersonalLabel(L"Fixed drives",L"Накопители"),left,top+12,right-left,true);
