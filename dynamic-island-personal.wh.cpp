@@ -2,7 +2,7 @@
 // @id              dynamic-island-personal
 // @name            Dynamic Island for Windows (Personal)
 // @description     Personal edition: dashboard, media, network, forecast, disks, quick tools, and existing Dynamic Island activities.
-// @version         2.1.0-beta.3
+// @version         2.1.0-beta.4
 // @author          Himanshu
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
@@ -14,11 +14,11 @@
 /*
 # Dynamic Island Personal
 
-Beta 3: warm Obsidian palette, Gaming controls in right-click menu and Quick tools, persistent island-only notification mute, and hide confirmation with the registered restore shortcut. Windows/Telegram notifications outside the island require their own settings.
+Beta 4: remembered section, five permanent sections (Media appears when active), standalone Gaming center with clickable metrics, combined weather forecast with manual city/IP selection and optional city clock. Calendar, network/disks, lyrics and File Tray are nested views. Windows location access is not implemented; use a fixed city to avoid VPN geolocation errors.
 
 An unofficial personal edition of [Dynamic Island for Windows](https://github.com/devcode90/Dynamic-Island-for-Windows) by Himanshu and upstream contributors. Native Direct2D desktop overlay for Windhawk.
 
-**Development preview — 2.1.0 Beta 3.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+**Development preview — 2.1.0 Beta 4.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
 
 ## Personal edition additions
 
@@ -77,7 +77,7 @@ The Dynamic Island intelligently expands to display context-aware dashboards. Yo
 
 ## ⚙️ Usage & Settings
 
-- **Hover & Scroll:** Hover over the island to seamlessly expand it. Use your mouse scroll wheel to swipe between the Media, Calendar, Weather, Hardware Monitor, File Tray, and Lyrics tabs.
+- **Hover & Scroll:** Hover over the island to seamlessly expand it. Use the mouse wheel or pagination dots to switch sections. Clock opens Calendar, System opens Network / Disks, Tools opens File Tray, and Media can open Lyrics via right-click > Pages. The last selected section is saved.
 - **File Tray:** Enable the File Tray module, then drag files onto the island. It jumps to the shelf to confirm the drop. Click a row to open that file, drag a row out to drop the file into any folder or app, or press the small ✕ on a row to remove just that file. The bin button in the header clears the whole shelf.
 - **Lyrics on the Collapsed Island:** Right-click the island and tick "Show lyrics on collapsed island". This choice is remembered across restarts. Long lines pan across as they are sung.
 - **Cross-Source Media Switching:** If multiple apps are playing media at the same time, you can smoothly swap between their active playback controls directly from the island without opening the apps.
@@ -1606,6 +1606,8 @@ struct WeatherSnapshot {
     double dailyUpdated = 0.0;
     bool dailyFahrenheit = false;
     std::wstring dailyCity;
+    int utcOffsetSeconds=0;
+    bool utcOffsetValid=false;
     bool hasData = false;
     float temperature = 0.0f;
     int weatherCode = 0;
@@ -1898,7 +1900,12 @@ template<class F> bool StartBackground(F&& fn) {
     } catch (...) { return false; }
 }
 
-std::atomic<int> g_idleTab = 0;
+// Stable section IDs, not volatile pagination positions.
+std::atomic<int> g_personalSection{3};
+std::atomic<int> g_personalClockPage{3}, g_personalSystemPage{2}, g_personalMediaPage{12}, g_personalToolsPage{8};
+std::atomic<bool> g_personalMediaContext{false};
+std::atomic<bool> g_personalCityClock{false};
+std::atomic<unsigned long long> g_personalWeatherRevision{0};
 // True while a media pill exists, i.e. while the Lyrics tab can be shown.
 // Set by the render loop; read by ActiveTabCount().
 std::atomic<bool> g_lyricsTabAvailable{false};
@@ -2014,6 +2021,22 @@ double NowSeconds() {
 
 float Clamp(float v, float lo, float hi) {
     return std::max(lo, std::min(hi, v));
+}
+
+bool PersonalCityTimeAvailable(const WeatherSnapshot& weather) {
+    return g_personalCityClock.load() && weather.utcOffsetValid && weather.hasData &&
+           NowSeconds()-weather.lastUpdated<3600.0;
+}
+void PersonalDisplayTime(SYSTEMTIME* result,const WeatherSnapshot& weather) {
+    GetLocalTime(result);
+    if(!PersonalCityTimeAvailable(weather)) return;
+    FILETIME utc{}; GetSystemTimeAsFileTime(&utc);
+    ULARGE_INTEGER ticks{}; ticks.LowPart=utc.dwLowDateTime; ticks.HighPart=utc.dwHighDateTime;
+    const LONGLONG adjusted=static_cast<LONGLONG>(ticks.QuadPart)+static_cast<LONGLONG>(weather.utcOffsetSeconds)*10000000LL;
+    if(adjusted<0) return;
+    ticks.QuadPart=static_cast<ULONGLONG>(adjusted);
+    FILETIME shifted{ticks.LowPart,ticks.HighPart}; SYSTEMTIME converted{};
+    if(FileTimeToSystemTime(&shifted,&converted)) *result=converted;
 }
 
 int ClampInt(int v, int lo, int hi) {
@@ -2153,63 +2176,75 @@ std::wstring FormatWithName(const wchar_t* format, const std::wstring& name) {
 // renderer, the scroll handler and the hit tests can all share this. That
 // arithmetic used to be copy-pasted in seven places, which is exactly how they
 // drifted out of sync.
-int ActiveTabCount(const Settings& settings) {
-    int count = 7;  // primary + calendar + network + forecast + tools + disks + home/time
-    // primary (media or clock) + calendar
-    if (settings.weather) ++count;
-    if (settings.hardwareMonitorModule) ++count;
-    if (settings.fileTrayModule) ++count;
-    if (settings.lyrics && g_lyricsTabAvailable.load(std::memory_order_relaxed)) ++count;
-    return count;
-}
-
-int PersonalTabStart(const Settings& settings) { return ActiveTabCount(settings)-5; }
-int NormalizedTabIndex(const Settings& settings) {
-    const int total = std::max(1, ActiveTabCount(settings));
-    const int raw = g_idleTab.load(std::memory_order_relaxed);
-    return ((raw % total) + total) % total;
-}
-
-// Tab order is always: primary, calendar, weather?, hardware?, file tray?
-// The expensive GPU / network counters are only sampled while the hardware card
-// is actually on screen, so that check needs the card's real index rather than
-// assuming it is the last tab -- which stopped being true once the File Tray
-// was added after it.
-// With "Pin lyrics as first tab" on (and a Lyrics tab present), the media view's
-// order is: lyrics, media, calendar, ... so the media tab and every tab after it
-// sit one position later. Returns the media tab's index: 0 normally, 1 when pinned.
-int MediaTabIndex(const Settings& settings) {
-    return (settings.lyricsPinnedFirst && settings.lyrics &&
-            g_lyricsTabAvailable.load(std::memory_order_relaxed)) ? 1 : 0;
-}
-
-int HardwareMonitorTabIndex(const Settings& settings) {
-    if (!settings.hardwareMonitorModule) {
-        return -1;
+int PersonalGroup(int page) {
+    switch(page) {
+        case 0: case 3: return 3;
+        case 1: case 7: return 7;
+        case 2: case 6: case 10: return 2;
+        case 5: case 12: return 12;
+        case 11: return 11;
+        case 4: case 8: return 8;
+        default: return 3;
     }
-    return 2 + (settings.weather ? 1 : 0) + MediaTabIndex(settings);
 }
-
-int FileTrayTabIndex(const Settings& settings) {
-    if (!settings.fileTrayModule) {
-        return -1;
+struct PersonalTabList {
+    std::array<int,6> values{};
+    size_t count=0;
+    void push_back(int v) { if(count<values.size()) values[count++]=v; }
+    size_t size() const { return count; }
+    const int* begin() const { return values.data(); }
+    const int* end() const { return values.data()+count; }
+    int operator[](size_t i) const { return values[i]; }
+};
+PersonalTabList PersonalActiveTabs(const Settings& settings, bool mediaContext) {
+    PersonalTabList tabs; tabs.push_back(g_personalClockPage.load());
+    if(settings.weather) tabs.push_back(7);
+    if(settings.hardwareMonitorModule) tabs.push_back(g_personalSystemPage.load());
+    if(mediaContext && settings.media) {
+        const bool lyricsAvailable=settings.lyrics && g_lyricsTabAvailable.load();
+        tabs.push_back(lyricsAvailable && g_personalMediaPage.load()==5?5:12);
     }
-    return 2 + (settings.weather ? 1 : 0) + (settings.hardwareMonitorModule ? 1 : 0) +
-           MediaTabIndex(settings);
+    tabs.push_back(11);
+    tabs.push_back(settings.fileTrayModule && g_personalToolsPage.load()==4?4:8);
+    return tabs;
 }
-
-// Moves the dashboard one tab (+1 = next, -1 = previous). Clamped at both ends:
-// pushing past the first or last tab is ignored completely (no wrap, no bounce),
-// so a free-spinning wheel or touchpad inertia can never make the edge tabs twitch.
+PersonalTabList PersonalActiveTabs(const Settings& settings) {
+    return PersonalActiveTabs(settings,g_personalMediaContext.load());
+}
+int PersonalIndexOf(const PersonalTabList& tabs,int page) {
+    auto it=std::find(tabs.begin(),tabs.end(),page);
+    return it==tabs.end()?-1:static_cast<int>(it-tabs.begin());
+}
+int PersonalSelectedIndex(const PersonalTabList& tabs) {
+    const int group=g_personalSection.load();
+    for(size_t i=0;i<tabs.size();++i) if(PersonalGroup(tabs[i])==group) return static_cast<int>(i);
+    return 0; // temporarily missing media/module: display clock without losing the selection
+}
+int ActiveTabCount(const Settings& settings) { return static_cast<int>(PersonalActiveTabs(settings).size()); }
+int NormalizedTabIndex(const Settings& settings) { return PersonalSelectedIndex(PersonalActiveTabs(settings)); }
+int PersonalCurrentPage(const Settings& settings) { const auto tabs=PersonalActiveTabs(settings); return tabs[PersonalSelectedIndex(tabs)]; }
+int MediaTabIndex(const Settings& settings) { return PersonalIndexOf(PersonalActiveTabs(settings),12); }
+int HardwareMonitorTabIndex(const Settings& settings) { return PersonalIndexOf(PersonalActiveTabs(settings),2); }
+int FileTrayTabIndex(const Settings& settings) { return PersonalIndexOf(PersonalActiveTabs(settings),4); }
+void PersonalSelectPage(int page, bool persist=true) {
+    const int group=PersonalGroup(page);
+    if(group==3) g_personalClockPage=(page==0?0:3);
+    else if(group==2) g_personalSystemPage=(page==6||page==10?page:2);
+    else if(group==12) g_personalMediaPage=(page==5?5:12);
+    else if(group==8) g_personalToolsPage=(page==4?4:8);
+    g_personalSection=group;
+    if(persist) Wh_SetIntValue(L"PersonalLastPageV4",page==1?7:page);
+    g_layoutDirty=true;
+}
+void PersonalSelectIndex(int index,const Settings& settings) {
+    auto tabs=PersonalActiveTabs(settings);
+    if(index>=0 && index<static_cast<int>(tabs.size())) PersonalSelectPage(tabs[index]);
+}
 void StepIdleTab(int direction) {
-    const Settings settings = GetSettingsCopy();
-    const int count = std::max(1, ActiveTabCount(settings));
-    const int next = NormalizedTabIndex(settings) + direction;
-    if (next < 0 || next >= count) {
-        return;
-    }
-    g_idleTab = next;
-    g_layoutDirty = true;
+    const auto settings=GetSettingsCopy();
+    const auto tabs=PersonalActiveTabs(settings);
+    const int next=PersonalSelectedIndex(tabs)+direction;
+    if(next>=0 && next<static_cast<int>(tabs.size())) PersonalSelectPage(tabs[next]);
 }
 
 // ── Localization (#35) ───────────────────────────────────────────────────────
@@ -3532,6 +3567,11 @@ void LoadSettings() {
     next.showMetricText = Wh_GetIntSetting(L"Modules.ShowMetricText") != 0;
     next.weather = Wh_GetIntSetting(L"Modules.Weather") != 0;
     next.weatherCity = GetStringSettingWithFallback(L"Modules.WeatherCity", L"Weather.WeatherCity", L"CalendarWeather.WeatherCity");
+    const int personalWeatherSource=Wh_GetIntValue(L"PersonalWeatherSource",0);
+    if(personalWeatherSource==1) {
+        wchar_t city[160]={};
+        if(Wh_GetStringValue(L"PersonalWeatherCity",city,ARRAYSIZE(city)) && city[0]) next.weatherCity=city;
+    } else if(personalWeatherSource==2) next.weatherCity.clear();
     next.weatherFahrenheit = Wh_GetIntSetting(L"Modules.WeatherFahrenheit") != 0;
     next.lyrics = Wh_GetIntSetting(L"Modules.Lyrics") != 0;
     next.lyricsVisualizer = Wh_GetIntSetting(L"Modules.LyricsVisualizer") != 0;
@@ -3842,11 +3882,13 @@ void LoadSettings() {
             std::fabs(next.backdropTint - g_settings.backdropTint) > 0.001f ||
             std::fabs(next.backdropFillAlpha - g_settings.backdropFillAlpha) > 0.001f ||
             next.alwaysOnTop != g_settings.alwaysOnTop;
+        if(cityChanged) ++g_personalWeatherRevision;
         g_settings = std::move(next);
     }
     g_layoutDirty = true;
-    if (cityChanged && g_settingsChangedEvent) {
-        SetEvent(g_settingsChangedEvent);
+    if (cityChanged) {
+        { std::lock_guard lock(g_stateMutex); g_state.weather=WeatherSnapshot{}; }
+        if(g_settingsChangedEvent) SetEvent(g_settingsChangedEvent);
     }
     // Installs or removes WH_KEYBOARD_LL to match. The keyboard thread would pick
     // this up on its next backstop tick anyway; this just makes it immediate.
@@ -6042,7 +6084,7 @@ DWORD WINAPI MediaThreadProc(void*) {
             if (isDifferentTrack) {
                 next.titleChangedAt = NowSeconds();
                 trackJustChanged = true;
-                g_idleTab = 0;
+                // Keep the selected dashboard when the track changes.
             }
 
             if (g_state.media.art &&
@@ -7277,14 +7319,34 @@ bool PersonalDailyArray(const std::string& json, const char* key, std::array<int
 }
 bool PersonalWeatherFallback(const std::wstring& city, bool fahrenheit, WeatherSnapshot& out) {
     if (city.empty()) return false;
-    auto geo = HttpGetEx(L"geocoding-api.open-meteo.com", (L"/v1/search?count=1&name=" + PercentEncodeUtf8(city)).c_str(), true, L"DynamicIsland/2.1.0-beta.1", true);
+    // Optional ISO country disambiguation: Gdansk, PL / Moscow, RU.
+    std::wstring name=city, country;
+    const size_t comma=city.rfind(L',');
+    if(comma!=std::wstring::npos) {
+        country=city.substr(comma+1);
+        while(!country.empty() && country.front()==L' ') country.erase(0,1);
+        while(!country.empty() && country.back()==L' ') country.pop_back();
+        if(country.size()==2 && ((country[0]>=L'A'&&country[0]<=L'Z')||(country[0]>=L'a'&&country[0]<=L'z')) && ((country[1]>=L'A'&&country[1]<=L'Z')||(country[1]>=L'a'&&country[1]<=L'z'))) {
+            country[0]=static_cast<wchar_t>(towupper(country[0])); country[1]=static_cast<wchar_t>(towupper(country[1]));
+            name=city.substr(0,comma);
+            while(!name.empty() && name.back()==L' ') name.pop_back();
+        } else country.clear();
+    }
+    if(name.empty()) return false;
+    const std::wstring geoPath=L"/v1/search?count=1&name="+PercentEncodeUtf8(name)+(country.empty()?L"":L"&countryCode="+country);
+    auto geo = HttpGetEx(L"geocoding-api.open-meteo.com",geoPath.c_str(), true, L"DynamicIsland/2.1.0-beta.4", true);
     double lat, lon;
     if (!geo.ok || geo.status != 200 || !PersonalWeatherNumber(geo.body, "latitude", lat) || !PersonalWeatherNumber(geo.body, "longitude", lon)) return false;
+    if(lat < -90 || lat > 90 || lon < -180 || lon > 180) return false;
     std::wstring path = L"/v1/forecast?latitude=" + std::to_wstring(lat) + L"&longitude=" + std::to_wstring(lon) +
         L"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m&daily=temperature_2m_min,temperature_2m_max,weather_code,precipitation_probability_max&timezone=auto&forecast_days=3";
     if (fahrenheit) path += L"&temperature_unit=fahrenheit&wind_speed_unit=mph";
-    auto res = HttpGetEx(L"api.open-meteo.com", path.c_str(), true, L"DynamicIsland/2.1.0-beta.1", true);
+    auto res = HttpGetEx(L"api.open-meteo.com", path.c_str(), true, L"DynamicIsland/2.1.0-beta.4", true);
     if (!res.ok || res.status != 200) return false;
+    double offset=0;
+    if(PersonalWeatherNumber(res.body,"utc_offset_seconds",offset) && offset>=-43200 && offset<=50400) {
+        out.utcOffsetSeconds=static_cast<int>(offset); out.utcOffsetValid=true;
+    }
     auto pos = res.body.find("\"current\"");
     if (pos == std::string::npos) return false;
     auto current = res.body.substr(pos);
@@ -7321,11 +7383,13 @@ DWORD WINAPI WeatherThreadProc(void*) {
         std::wstring cityOverride;
         bool isFahrenheit = false;
         bool weatherEnabled = true;
+        unsigned long long revision=0;
         {
             // g_settingsMutex, not g_stateMutex: all three values below live in
             // g_settings, so the old g_stateMutex here guarded nothing and left
             // the weatherCity string copy racing against LoadSettings().
             std::lock_guard lock(g_settingsMutex);
+            revision=g_personalWeatherRevision.load();
             weatherEnabled = g_settings.weather;
             cityOverride = g_settings.weatherCity;
             isFahrenheit = g_settings.weatherFahrenheit;
@@ -7349,14 +7413,14 @@ DWORD WINAPI WeatherThreadProc(void*) {
         if(openMeteoTried) {
             WeatherSnapshot data;
             if(PersonalWeatherFallback(cityOverride,isFahrenheit,data)) {
-                std::lock_guard lock(g_stateMutex); g_state.weather=std::move(data);
-                weatherCommitted=true; g_layoutDirty=true;
+                std::lock_guard lock(g_stateMutex);
+                if(revision==g_personalWeatherRevision.load()) { g_state.weather=std::move(data); weatherCommitted=true; g_layoutDirty=true; }
             }
         }
         std::string wRes;
-        if(!weatherCommitted && WaitForSingleObject(g_stopEvent,0)==WAIT_TIMEOUT) {
+        if(!weatherCommitted && cityOverride.empty() && WaitForSingleObject(g_stopEvent,0)==WAIT_TIMEOUT) {
             Wh_Log(L"Weather: Requesting weather from wttr.in/host: wttr.in, path: %s", url.c_str());
-            auto weatherResponse=HttpGetEx(L"wttr.in",url.c_str(),true,L"DynamicIsland/2.1.0-beta.1",true);
+            auto weatherResponse=HttpGetEx(L"wttr.in",url.c_str(),true,L"DynamicIsland/2.1.0-beta.4",true);
             if(weatherResponse.ok && weatherResponse.status==200) wRes=std::move(weatherResponse.body);
         }
 
@@ -7471,6 +7535,7 @@ DWORD WINAPI WeatherThreadProc(void*) {
 
             if (weatherCommitted) {
                 std::lock_guard lock(g_stateMutex);
+                if(revision!=g_personalWeatherRevision.load()) continue;
                 g_state.weather.hasData = true;
                 g_state.weather.temperature = temp;
                 g_state.weather.weatherCode = code;
@@ -7494,6 +7559,9 @@ DWORD WINAPI WeatherThreadProc(void*) {
             WeatherSnapshot fallback;
             if (PersonalWeatherFallback(forecastCity, isFahrenheit, fallback)) {
                 std::lock_guard lock(g_stateMutex);
+                if(revision!=g_personalWeatherRevision.load()) continue;
+                g_state.weather.utcOffsetSeconds=fallback.utcOffsetSeconds;
+                g_state.weather.utcOffsetValid=fallback.utcOffsetValid;
                 g_state.weather.dailyLow=fallback.dailyLow;
                 g_state.weather.dailyHigh=fallback.dailyHigh;
                 g_state.weather.dailyCode=fallback.dailyCode;
@@ -7526,6 +7594,7 @@ DWORD WINAPI WeatherThreadProc(void*) {
             }
         }
 
+        if(revision!=g_personalWeatherRevision.load()) continue;
         HANDLE events[] = {g_stopEvent, g_settingsChangedEvent};
         DWORD waitResult = WaitForMultipleObjects(2, events, FALSE, waitMs);
         if (waitResult == WAIT_OBJECT_0) {
@@ -12802,43 +12871,37 @@ void ShowMediaSourcePopup(HWND hwnd, POINT screenPoint) {
 }
 
 void PersonalToolsMenu(HWND hwnd, int section=0);
-void PersonalPagesMenu(HWND hwnd, bool mediaActive);
 void PersonalOpenPage(int page, bool mediaActive, const Settings& settings) {
-    // page: home, system, network, media, tools, forecast, disks, time
-    int tab=-1;
-    const int first=PersonalTabStart(settings);
-    switch(page) {
-        case 0: tab=ActiveTabCount(settings)-1; break;
-        case 1: tab=HardwareMonitorTabIndex(settings); break;
-        case 2: tab=first; break;
-        case 3: if(mediaActive) tab=MediaTabIndex(settings); break;
-        case 4: tab=first+2; break;
-        case 5: tab=first+1; break;
-        case 6: tab=first+3; break;
-        case 7: if(!mediaActive) tab=0; break;
-    }
-    if(tab>=0 && tab<ActiveTabCount(settings)) {
-        g_idleTab=tab;
-        g_clickExpanded=true;
-        g_personalPageUntil=NowSeconds()+0.8;
-        g_layoutDirty=true;
+    const int group=PersonalGroup(page);
+    if((group==7&&!settings.weather)||(group==2&&!settings.hardwareMonitorModule)||
+       (group==12&&!mediaActive)||(page==4&&!settings.fileTrayModule)||
+       (page==5&&(!settings.lyrics||!g_lyricsTabAvailable.load()))) return;
+    PersonalSelectPage(page);
+    g_clickExpanded=true;
+    g_personalPageUntil=NowSeconds()+0.8;
+    g_layoutDirty=true;
+}
+void AppendPersonalPages(HMENU menu,bool mediaActive,const Settings& settings) {
+    const int pages[]={3,0,7,2,6,10,12,5,11,8,4};
+    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы")};
+    for(size_t i=0;i<ARRAYSIZE(pages);++i) {
+        const int page=pages[i],group=PersonalGroup(page);
+        if((group==7&&!settings.weather)||(group==2&&!settings.hardwareMonitorModule)||
+           (group==12&&!mediaActive)||(page==4&&!settings.fileTrayModule)||
+           (page==5&&(!settings.lyrics||!g_lyricsTabAvailable.load()))) continue;
+        AppendMenuW(menu,MF_STRING|(PersonalCurrentPage(settings)==page?MF_CHECKED:0),5100+page,names[i]);
     }
 }
 void PersonalPagesMenu(HWND hwnd,bool mediaActive) {
-    const auto settings=GetSettingsCopy();
-    HMENU menu=CreatePopupMenu(); if(!menu) return;
-    const int order[]={7,0,1,2,3,4,5,6};
-    const wchar_t* names[]={PersonalLabel(L"Overview",L"Обзор"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"Forecast",L"Прогноз"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Clock",L"Часы")};
-    for(int i:order) {
-        if(i==3 && !mediaActive) continue;
-        bool enabled=(i!=1 || settings.hardwareMonitorModule) && (i!=3 || mediaActive) && (i!=7 || !mediaActive);
-        AppendMenuW(menu,MF_STRING|(enabled?0:MF_GRAYED),5000+i,names[i]);
-    }
+    auto settings=GetSettingsCopy(); HMENU menu=CreatePopupMenu(); if(!menu) return;
+    AppendPersonalPages(menu,mediaActive,settings);
     POINT pt{}; GetCursorPos(&pt); SetForegroundWindow(hwnd);
-    UINT cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+    const UINT cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
-    if(cmd>=5000 && cmd<5008) PersonalOpenPage(static_cast<int>(cmd-5000),mediaActive,settings);
+    if(cmd>=5100 && cmd<=5112) PersonalOpenPage(static_cast<int>(cmd-5100),mediaActive,settings);
 }
+void PersonalWeatherMenu(HWND hwnd);
+void PersonalApplyGameCommand(HWND hwnd,UINT cmd);
 bool PersonalConfirmHide(HWND hwnd) {
     if(!g_hotkeyRegistered) {
         MessageBoxW(hwnd,PersonalLabel(L"Enable the Hide/Show shortcut in Windhawk first.",L"Сначала включи горячую клавишу показа и скрытия в Windhawk."),L"Dynamic Island",MB_OK|MB_ICONINFORMATION);
@@ -12871,17 +12934,12 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     { std::lock_guard lock(g_stateMutex); personalMediaSnapshot=g_state.media; }
     bool personalMedia=personalSettings.media && personalMediaSnapshot.available && !MediaExpandBlocked(personalMediaSnapshot);
     HMENU pagesMenu = CreatePopupMenu();
-    const wchar_t* pageNames[]={PersonalLabel(L"Home",L"Главная"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"Forecast",L"Прогноз"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Clock",L"Часы")};
-    const int personalOrder[]={7,0,1,2,3,4,5,6};
-    for(int i:personalOrder) {
-        if(i==3 && !personalMedia) continue;
-        const bool enabled=(i!=1 || personalSettings.hardwareMonitorModule) && (i!=3 || personalMedia) && (i!=7 || !personalMedia);
-        AppendMenuW(pagesMenu,MF_STRING | (enabled?0:MF_GRAYED),5000+i,pageNames[i]);
-    }
+    AppendPersonalPages(pagesMenu,personalMedia,personalSettings);
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(pagesMenu),PersonalLabel(L"Pages",L"Разделы"));
     AppendMenuW(menu,MF_STRING,5008,PersonalLabel(L"Quick tools",L"Быстрые действия"));
     AppendMenuW(menu,MF_STRING,5009,PersonalLabel(L"Modes",L"Режимы"));
     AppendMenuW(menu,MF_STRING,5010,PersonalLabel(L"Gaming controls",L"Игровые настройки"));
+    if(personalSettings.weather) AppendMenuW(menu,MF_STRING,5011,PersonalLabel(L"Weather location",L"Город и время"));
     AppendMenuW(menu, MF_STRING, 40, g_manuallyHidden.load() ? L"Show Island" : L"Hide Island");
     AppendMenuW(menu, MF_STRING, 1, L"Dismiss");
     AppendMenuW(menu, MF_STRING | (GetSettingsCopy().songRecognition ? 0 : (MF_GRAYED | MF_DISABLED)), 44,
@@ -13043,10 +13101,11 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         return;
     }
 
-    if (cmd>=5000 && cmd<5008) { PersonalOpenPage(static_cast<int>(cmd-5000),personalMedia,personalSettings); return; }
+    if (cmd>=5100 && cmd<=5112) { PersonalOpenPage(static_cast<int>(cmd-5100),personalMedia,personalSettings); return; }
     if (cmd==5008) { PersonalToolsMenu(hwnd); return; }
     if (cmd==5009) { PersonalToolsMenu(hwnd,5); return; }
     if (cmd==5010) { PersonalToolsMenu(hwnd,6); return; }
+    if (cmd==5011) { PersonalWeatherMenu(hwnd); return; }
     if (cmd >= kMediaSourceMenuIdBase) {
         ApplyMediaSourceMenuCommand(cmd, mediaSourceItems);
         return;
@@ -13187,7 +13246,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         case 14: {
             Wh_SetIntValue(L"LyricsPinnedFirst", Wh_GetIntValue(L"LyricsPinnedFirst", 0) ? 0 : 1);
             LoadSettings();
-            g_idleTab = 0;  // back to the (new) first tab
+            PersonalSelectPage(Wh_GetIntValue(L"LyricsPinnedFirst",0)?5:12);
             g_layoutDirty = true;
             TriggerNudge();
             break;
@@ -13745,7 +13804,7 @@ class Renderer {
         IDWriteTextFormat* fmt = idleTextFormat_ ? idleTextFormat_.Get() : smallTextFormat_.Get();
 
         SYSTEMTIME local = {};
-        GetLocalTime(&local);
+        PersonalDisplayTime(&local,state.weather);
         const std::wstring clock = FormatIslandTime(local, settings.clockFollowSystem,
                                                     settings.use24HourClock, settings.showSeconds);
         metrics.clockWidth =
@@ -13801,7 +13860,7 @@ class Renderer {
         IDWriteTextFormat* fmt = idleTextFormat_ ? idleTextFormat_.Get() : smallTextFormat_.Get();
 
         SYSTEMTIME local = {};
-        GetLocalTime(&local);
+        PersonalDisplayTime(&local,state.weather);
         const std::wstring clock = FormatIslandTime(local, settings.clockFollowSystem,
                                                     settings.use24HourClock, settings.showSeconds);
         metrics.clockWidth =
@@ -15026,7 +15085,7 @@ class Renderer {
         target_->DrawTextW(dayStr, static_cast<UINT32>(wcslen(dayStr)),
                            calDayLargeFormat_ ? calDayLargeFormat_.Get() : hugeTextFormat_.Get(),
                            D2D1::RectF(hero.left, hero.top + 34.0f * scale,
-                                       hero.right, hero.bottom - 26.0f * scale),
+                                       hero.right, hero.bottom - 42.0f * scale),
                            textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
         mutedBrush_->SetOpacity(0.70f);
@@ -15034,8 +15093,8 @@ class Renderer {
             target_->DrawTextW(calendarCachedWeekdayName_.c_str(),
                                static_cast<UINT32>(calendarCachedWeekdayName_.size()),
                                boldTextFormat_.Get(),
-                               D2D1::RectF(hero.left + 4.0f * scale, hero.bottom - 24.0f * scale,
-                                           hero.right - 4.0f * scale, hero.bottom - 6.0f * scale),
+                               D2D1::RectF(hero.left + 4.0f * scale, hero.bottom - 40.0f * scale,
+                                           hero.right - 4.0f * scale, hero.bottom - 22.0f * scale),
                                mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
 
@@ -15832,7 +15891,7 @@ class Renderer {
         textBrush_->SetOpacity(0.96f);
         if (boldTextFormat_) {
             boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            const wchar_t* title = Loc(L"File Tray");
+            const wchar_t* title = PersonalLabel(L"‹ Tools / Files",L"‹ Утилиты / файлы");
             target_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), boldTextFormat_.Get(),
                                headerRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -16362,7 +16421,7 @@ class Renderer {
         textBrush_->SetOpacity(0.96f);
         if (boldTextFormat_) {
             boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            const wchar_t* title = Loc(L"Lyrics");
+            const wchar_t* title = PersonalLabel(L"‹ Player / Lyrics",L"‹ Плеер / текст");
             target_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), boldTextFormat_.Get(),
                                D2D1::RectF(rect.left + 26.0f * scale, rect.top + 14.0f * scale,
                                            rect.right - 96.0f * scale, rect.top + 36.0f * scale),
@@ -16764,6 +16823,11 @@ class Renderer {
 
         const float cx = (rect.left + rect.right) * 0.5f;
         const float cy = (rect.top + rect.bottom) * 0.5f;
+        if(smallTextFormat_) {
+            const wchar_t* source=PersonalCityTimeAvailable(state.weather)?PersonalLabel(L"City time",L"Время города"):PersonalLabel(L"Windows time",L"Время Windows");
+            auto layout=MakeLineLayout(source,smallTextFormat_.Get(),145,nullptr,true);
+            if(layout) { textBrush_->SetOpacity(0.75f); target_->DrawTextLayout(D2D1::Point2F(rect.left+24,rect.top+10),layout.Get(),textBrush_.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP); }
+        }
 
         if (settings.clockAccentGlow) {
             D2D1_COLOR_F accentColor = accentBrush_ ? accentBrush_->GetColor() : D2D1::ColorF(0x4cc9f0);
@@ -16909,6 +16973,29 @@ class Renderer {
         mutedBrush_->SetOpacity(0.75f);
     }
 
+    void DrawPersonalSectionLinks(D2D1_RECT_F rect,const Settings& settings,int page) {
+        // Header links occupy the right part of the existing heading band, not the content rows.
+        const wchar_t* label=nullptr;
+        if(page==3) label=PersonalLabel(L"Calendar",L"Календарь");
+        else if(page==0) label=PersonalLabel(L"Clock",L"Часы");
+        else if(page==2) label=PersonalLabel(L"Network / disks",L"Сеть / диски");
+        else if(page==6||page==10) label=PersonalLabel(L"System",L"Система");
+        if(!label||!smallTextFormat_) return;
+        const float right=page==0?rect.left+109:rect.right-25;
+        const float left=page==0?rect.left+28:right-113;
+        const float y=page==0?rect.bottom-40:rect.top+7;
+        if(right-left<50) return;
+        DrawCard(D2D1::RectF(left,y,right,y+20),7);
+        DWRITE_TEXT_METRICS tm{};
+        auto layout=MakeLineLayout(label,smallTextFormat_.Get(),right-left-10,&tm,true);
+        if(layout) {
+            textBrush_->SetOpacity(0.94f);
+            target_->PushAxisAlignedClip(D2D1::RectF(left,y,right,y+20),D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            target_->DrawTextLayout(D2D1::Point2F(left+std::max(5.0f,(right-left-tm.width)*0.5f),y+std::max(0.0f,(20-tm.height)*0.5f)),layout.Get(),textBrush_.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            target_->PopAxisAlignedClip();
+        }
+        (void)settings;
+    }
     void DrawPersonalPage(const SharedState& state, D2D1_RECT_F rect, const Settings& settings, int page) {
         const float left=rect.left+22, right=rect.right-25, top=rect.top;
         if (right-left<120 || !smallTextFormat_ || !boldTextFormat_) return;
@@ -16930,7 +17017,7 @@ class Renderer {
         };
         float w=(right-left-8)*0.5f;
         if(page==9) {
-            SYSTEMTIME local{}; GetLocalTime(&local);
+            SYSTEMTIME local{}; PersonalDisplayTime(&local,state.weather);
             const auto time=FormatIslandTime(local,settings.clockFollowSystem,settings.use24HourClock,settings.showSeconds);
             line(PersonalLabel(L"Overview",L"Главная"),left,top+9,right-left,true);
             const bool weatherOk=state.weather.hasData && settings.weather && NowSeconds()-state.weather.lastUpdated<3600;
@@ -16956,28 +17043,39 @@ class Renderer {
             tile(left+w+8,top+94,w,L"Proxy",state.system.proxyConfigured?PersonalLabel(L"Configured",L"Настроен"):PersonalLabel(L"Not configured",L"Не настроен"));
             line(PersonalLabel(L"Adapter detection is not a security check",L"Статус адаптера не гарантирует защиту"),left,top+149,right-left);
         } else if(page==7) {
-            line(PersonalLabel(L"3-day forecast",L"Прогноз на 3 дня"),left,top+12,right-left,true);
-            const bool valid=state.weather.dailyValid && settings.weather && NowSeconds()-state.weather.dailyUpdated<3600 && state.weather.dailyFahrenheit==settings.weatherFahrenheit && (settings.weatherCity.empty() || state.weather.dailyCity==settings.weatherCity);
-            if(!valid) { line(PersonalLabel(L"No forecast. Set Weather City in settings.",L"Нет прогноза. Укажи город в настройках."),left,top+56,right-left); textBrush_->SetOpacity(0.96f); return; }
-            const float cw=(right-left-16)/3;
+            const double now=NowSeconds();
+            const bool current=state.weather.hasData && now-state.weather.lastUpdated<3600;
+            const bool valid=state.weather.dailyValid && now-state.weather.dailyUpdated<3600 && state.weather.dailyFahrenheit==settings.weatherFahrenheit && (settings.weatherCity.empty()||state.weather.dailyCity==settings.weatherCity);
+            std::wstring city=current?state.weather.city:settings.weatherCity;
+            if(city.empty()) city=PersonalLabel(L"Automatic location",L"Авто по IP");
+            line(city,left,top+9,right-left-112,true);
+            DrawCard(D2D1::RectF(right-100,top+7,right,top+29),7);
+            line(PersonalLabel(L"City / time",L"Город / время"),right-94,top+8,88,true);
+            auto weatherInk=AcquireBrush(WithAlpha(material_.accent,0.95f));
+            if(current && weatherInk) DrawWeatherIcon(D2D1::Point2F(left+15,top+47),29,WeatherVisualFromCode(state.weather.weatherCode),weatherInk,weatherInk);
+            const std::wstring temp=current?std::to_wstring(static_cast<int>(std::lround(state.weather.temperature)))+L"°":L"--";
+            line(temp,left+34,top+31,60,true);
+            line(current?state.weather.weatherDesc:PersonalLabel(L"Weather unavailable",L"Погода недоступна"),left+100,top+31,right-left-100);
+            const std::wstring details=current?std::wstring(PersonalLabel(L"Wind ",L"Ветер "))+state.weather.windSpeed+(settings.weatherFahrenheit?L" mph":L" км/ч")+L"  ·  "+PersonalLabel(L"Humidity ",L"Влажность ")+state.weather.humidity+L"%":PersonalLabel(L"Choose a city if the IP is incorrect",L"Если IP ошибается, выбери город");
+            line(details,left,top+53,right-left);
+            const float cw=(right-left-12)/3;
             for(int i=0;i<3;++i) {
-                wchar_t v[48]; swprintf_s(v,L"%d° / %d°%ls",state.weather.dailyLow[i],state.weather.dailyHigh[i],settings.weatherFahrenheit?L"F":L"C");
-                std::wstring label=i==0?PersonalLabel(L"Today",L"Сегодня"):i==1?PersonalLabel(L"Tomorrow",L"Завтра"):PersonalLabel(L"Day 3",L"Послезавтра");
-                const float x=left+i*(cw+8);
-                DrawCard(D2D1::RectF(x,top+38,x+cw,top+125),10);
-                line(label,x+7,top+41,cw-14,true);
-                int c=state.weather.dailyCode[i];
-                int wc=c==0?113:c==1||c==2?116:c==3?122:c<=48?248:c>=95?389:((c>=71&&c<=77)||c==85||c==86)?338:296;
-                auto ink=AcquireBrush(WithAlpha(material_.accent,0.95f));
-                if(c>=0 && ink) DrawWeatherIcon(D2D1::Point2F(x+cw*0.5f,top+73),24,WeatherVisualFromCode(wc),ink,ink);
-                line(v,x+7,top+87,cw-14,true);
-                if(state.weather.dailyRain[i]>=0 && state.weather.dailyRain[i]<=100) line(std::wstring(PersonalLabel(L"Rain ",L"Осадки "))+std::to_wstring(state.weather.dailyRain[i])+L"%",x+7,top+105,cw-14);
+                const float x=left+i*(cw+6);
+                DrawCard(D2D1::RectF(x,top+79,x+cw,top+143),9);
+                const wchar_t* label=i==0?PersonalLabel(L"Today",L"Сегодня"):i==1?PersonalLabel(L"Tomorrow",L"Завтра"):PersonalLabel(L"Day 3",L"Послезавтра");
+                line(label,x+6,top+80,cw-12);
+                wchar_t v[48]=L"--";
+                if(valid) swprintf_s(v,L"%d° / %d°",state.weather.dailyLow[i],state.weather.dailyHigh[i]);
+                line(v,x+6,top+101,cw-(valid && cw>=95 && state.weather.dailyCode[i]>=0?29:12),true);
+                if(valid && weatherInk && state.weather.dailyCode[i]>=0 && cw>=95) {
+                    const int c=state.weather.dailyCode[i];
+                    const int wc=c==0?113:c<=2?116:c==3?122:c<=48?248:c>=95?389:((c>=71&&c<=77)||c==85||c==86)?338:296;
+                    DrawWeatherIcon(D2D1::Point2F(x+cw-12,top+111),17,WeatherVisualFromCode(wc),weatherInk,weatherInk);
+                }
+                if(valid && state.weather.dailyRain[i]>=0) line(std::wstring(PersonalLabel(L"Rain ",L"Осадки "))+std::to_wstring(state.weather.dailyRain[i])+L"%",x+6,top+121,cw-12);
             }
-            line(state.weather.dailyCity,left,top+129,right-left,true);
-            if(state.weather.hasData && NowSeconds()-state.weather.lastUpdated<3600) {
-                std::wstring details=std::wstring(PersonalLabel(L"Wind: ",L"Ветер: "))+state.weather.windSpeed+(settings.weatherFahrenheit?L" mph":L" км/ч")+L"   "+PersonalLabel(L"Humidity: ",L"Влажность: ")+state.weather.humidity+L"%";
-                line(details,left,top+151,right-left-20);
-            }
+            const std::wstring source=settings.weatherCity.empty()?PersonalLabel(L"IP location · VPN may affect it",L"Геолокация IP · зависит от VPN"):PersonalLabel(L"Manual city · independent of VPN",L"Ручной город · не зависит от VPN");
+            line(source,left,top+148,right-left);
         } else if(page==10) {
             line(PersonalLabel(L"Fixed drives",L"Накопители"),left,top+12,right-left,true);
             if(!state.system.personalDiskValid) { line(PersonalLabel(L"Waiting for disk data",L"Ожидание данных"),left,top+48,right-left); }
@@ -16996,18 +17094,36 @@ class Renderer {
                 }
                 if(total>shown) line(L"+"+std::to_wstring(total-shown),left,top+157,right-left);
             }
+        } else if(page==11) {
+            line(PersonalLabel(L"Gaming center",L"Игровой центр"),left,top+9,right-left,true);
+            const bool overlay=settings.gameOverlay||g_gameOverlayPinned.load();
+            const float cw=(right-left-12)/3;
+            auto button=[&](float x,float y,float width,const wchar_t* label,bool on) {
+                DrawCard(D2D1::RectF(x,y,x+width,y+33),9,on);
+                auto color=AcquireBrush(WithAlpha(on?material_.accent:material_.textPrimary,on?0.98f:0.28f));
+                if(color) target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x+11,y+16.5f),3,3),color);
+                line(label,x+19,y+6,width-24,true);
+            };
+            const wchar_t* labels[]={L"FPS",L"CPU",L"GPU",L"RAM",L"DISK",PersonalLabel(L"Compact",L"Компакт")};
+            const bool enabled[]={settings.gameOverlayShowFps,settings.gameOverlayShowCpu,settings.gameOverlayShowGpu,settings.gameOverlayShowRam,settings.gameOverlayShowDisk,settings.gameOverlayCompact};
+            for(int i=0;i<6;++i) button(left+(i%3)*(cw+6),top+34+(i/3)*40,cw,labels[i],enabled[i]);
+            button(left,top+114,w,PersonalLabel(L"Overlay",L"Оверлей"),overlay);
+            button(left+w+8,top+114,w,PersonalLabel(L"Hide fullscreen",L"Скрыть в игре"),settings.autoHideFullscreen);
+            line(PersonalLabel(L"Right click: more controls",L"ПКМ: дополнительные настройки"),left,top+151,right-left);
         } else if(page==8) {
-            line(PersonalLabel(L"Quick tools",L"Инструменты"),left,top+12,right-left,true);
+            line(PersonalLabel(L"Quick tools",L"Инструменты"),left,top+9,right-left,true);
             double elapsed=g_personalWatchElapsed+(g_personalWatchRunning?NowSeconds()-g_personalWatchStart:0);
             int sec=static_cast<int>(std::min(elapsed,359999.0)); wchar_t time[32]; swprintf_s(time,L"%02d:%02d:%02d",sec/3600,(sec/60)%60,sec%60);
-            tile(left,top+38,w,PersonalLabel(L"Stopwatch",L"Секундомер"),time);
-            tile(left+w+8,top+38,w,PersonalLabel(L"Clipboard",L"Буфер обмена"),settings.personalClipboard?std::to_wstring(g_personalClipboard.size()):PersonalLabel(L"Enable",L"Разрешить"));
-            tile(left,top+94,w,PersonalLabel(L"Focus timer",L"Таймер"),state.timer.active?PersonalLabel(L"Running / paused",L"Активен"):PersonalLabel(L"Start",L"Запустить"));
-            tile(left+w+8,top+94,w,PersonalLabel(L"Applications",L"Приложения"),PersonalLabel(L"Quick launch",L"Быстрый запуск"));
-            DrawCard(D2D1::RectF(left,top+148,left+w,top+174),8,g_personalQuiet.load());
-            line(PersonalLabel(L"Modes",L"Режимы"),left+8,top+150,w-16,true);
-            DrawCard(D2D1::RectF(left+w+8,top+148,right,top+174),8,settings.gameOverlay || g_gameOverlayPinned.load());
-            line(PersonalLabel(L"Gaming",L"Игры"),left+w+16,top+150,w-16,true);
+            auto tool=[&](float x,float y,const std::wstring& name,const std::wstring& val) {
+                DrawCard(D2D1::RectF(x,y,x+w,y+39),9);
+                line(name,x+9,y,w-18); line(val,x+9,y+18,w-18,true);
+            };
+            tool(left,top+32,PersonalLabel(L"Stopwatch",L"Секундомер"),time);
+            tool(left+w+8,top+32,PersonalLabel(L"Clipboard",L"Буфер обмена"),settings.personalClipboard?std::to_wstring(g_personalClipboard.size()):PersonalLabel(L"Enable",L"Разрешить"));
+            tool(left,top+78,PersonalLabel(L"Timer",L"Таймер"),state.timer.active?PersonalLabel(L"Active",L"Активен"):PersonalLabel(L"Start",L"Запустить"));
+            tool(left+w+8,top+78,PersonalLabel(L"Applications",L"Приложения"),PersonalLabel(L"Quick launch",L"Быстрый запуск"));
+            tool(left,top+124,PersonalLabel(L"Modes",L"Режимы"),g_personalQuiet.load()?PersonalLabel(L"Quiet on",L"Тишина вкл."):PersonalLabel(L"Quiet off",L"Тишина выкл."));
+            if(settings.fileTrayModule) tool(left+w+8,top+124,PersonalLabel(L"File Tray",L"Файлы"),PersonalLabel(L"Open shelf",L"Открыть полку"));
         }
         textBrush_->SetOpacity(0.96f);
     }
@@ -17039,7 +17155,7 @@ class Renderer {
         }
 
         SYSTEMTIME local = {};
-        GetLocalTime(&local);
+        PersonalDisplayTime(&local,state.weather);
         const std::wstring collapsedTime = FormatIslandTime(local, settings.clockFollowSystem,
                                                             settings.use24HourClock,
                                                             settings.showSeconds);
@@ -17183,18 +17299,9 @@ class Renderer {
                                    dashFadeLayer);
             }
 
-            // Expanded Mode. Order must match ActiveTabCount()/FileTrayTabIndex().
-            std::vector<int> activeTabs;
-            activeTabs.push_back(3); // Clock first
-            activeTabs.push_back(0); // Calendar
-            if (settings.weather) activeTabs.push_back(1);
-            if (settings.hardwareMonitorModule) activeTabs.push_back(2);
-            if (settings.fileTrayModule) activeTabs.push_back(4);
-            activeTabs.insert(activeTabs.end(), {6,7,8,10,9});
-
-            int maxTabs = static_cast<int>(activeTabs.size());
-            int tabIdx = NormalizedTabIndex(settings);
-            if (tabIdx >= maxTabs) tabIdx = maxTabs - 1;
+            const auto activeTabs=PersonalActiveTabs(settings,false);
+            const int maxTabs=static_cast<int>(activeTabs.size());
+            const int tabIdx=PersonalSelectedIndex(activeTabs);
 
             // Lay the expanded view out at its final size, centred horizontally and
             // pinned to the top, so growing the pill only reveals it (same as media)
@@ -17208,10 +17315,10 @@ class Renderer {
             DrawTabTransition(1, tabIdx, activeTabs, fullRect, now, [&](int activeTabId) {
                 if (activeTabId == 3) DrawTimeDashboard(state, fullRect, settings, now, scale, local);
                 else if (activeTabId == 0) DrawCalendarDashboard(state, fullRect, settings, now, scale, local);
-                else if (activeTabId == 1) DrawWeatherDashboard(state, fullRect, settings, now, scale, hasWeather, wIcon, wText);
                 else if (activeTabId == 2) DrawHardwareMonitorDashboard(state, fullRect, settings, scale);
                 else if (activeTabId == 4) DrawFileTrayDashboard(state, fullRect, settings, scale);
-                else if (activeTabId >= 6) DrawPersonalPage(state, fullRect, settings, activeTabId);
+                else DrawPersonalPage(state, fullRect, settings, activeTabId);
+                DrawPersonalSectionLinks(fullRect,settings,activeTabId);
             });
 
             DrawTabPagination(fullRect, maxTabs);
@@ -17222,7 +17329,6 @@ class Renderer {
         }
 
         if (expandedAlpha <= 0.01f && !g_trayDragOver.load(std::memory_order_relaxed) && !g_pinnedExpanded.load() && !g_clickExpanded.load()) {
-            g_idleTab = 0;
             ResetTabTransition();
         }
 
@@ -17420,7 +17526,7 @@ class Renderer {
     }
 
     template <typename DrawFn>
-    void DrawTabTransition(int context, int tabIdx, const std::vector<int>& tabIds,
+    void DrawTabTransition(int context, int tabIdx, const PersonalTabList& tabIds,
                            D2D1_RECT_F rect, double now, DrawFn&& drawTab) {
         const int count = static_cast<int>(tabIds.size());
         if (count <= 0) {
@@ -17754,28 +17860,12 @@ class Renderer {
         if (expandedAlpha > 0.01f && mask && layer) {
             target_->PushLayer(D2D1::LayerParameters(rect, mask.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), expandedAlpha, nullptr, D2D1_LAYER_OPTIONS_NONE), layer);
 
-            // Order must match ActiveTabCount()/FileTrayTabIndex().
-            std::vector<int> activeTabs;
-            // Lyrics goes first when pinned; otherwise it stays last. Must match MediaTabIndex().
-            const bool lyricsAvailable = settings.lyrics && g_lyricsTabAvailable.load(std::memory_order_relaxed);
-            const bool lyricsFirst = settings.lyricsPinnedFirst && lyricsAvailable;
-            if (lyricsFirst) activeTabs.push_back(5);  // Lyrics (pinned first)
-            activeTabs.push_back(0); // Media
-            activeTabs.push_back(1); // Calendar
-            if (settings.weather) activeTabs.push_back(2);
-            if (settings.hardwareMonitorModule) activeTabs.push_back(3);
-            if (settings.fileTrayModule) activeTabs.push_back(4);
-            if (lyricsAvailable && !lyricsFirst) activeTabs.push_back(5);  // Lyrics (last)
-            activeTabs.insert(activeTabs.end(), {6,7,8,10,9});
-
-            // Same settings object as the list above, so the index can't be
-            // normalised against a tab set that no longer matches.
-            int maxTabs = static_cast<int>(activeTabs.size());
-            int tabIdx = NormalizedTabIndex(settings);
-            if (tabIdx >= maxTabs) tabIdx = maxTabs - 1;
+            const auto activeTabs=PersonalActiveTabs(settings,true);
+            const int maxTabs=static_cast<int>(activeTabs.size());
+            const int tabIdx=PersonalSelectedIndex(activeTabs);
 
             auto drawTabContent = [&](int activeTabId) {
-            if (activeTabId == 0) {
+            if (activeTabId == 12) {
                 // With side lyrics on, the player lives in the left part of the island and
                 // the rest of this branch (which uses `rect`) lays out exactly as before.
                 const D2D1_RECT_F fullIslandRect = rect;
@@ -18000,18 +18090,11 @@ class Renderer {
                                                     fullIslandRect.right, fullIslandRect.bottom),
                                         settings, now);
                 }
-            } else if (activeTabId == 1) {
-                SYSTEMTIME local = {}; GetLocalTime(&local);
-                DrawCalendarDashboard(state, rect, settings, now, 1.0f, local);
+            } else if (activeTabId == 3 || activeTabId == 0) {
+                SYSTEMTIME local={}; PersonalDisplayTime(&local,state.weather);
+                if(activeTabId==3) DrawTimeDashboard(state,rect,settings,now,1.0f,local);
+                else DrawCalendarDashboard(state,rect,settings,now,1.0f,local);
             } else if (activeTabId == 2) {
-                bool hasWeather = state.weather.hasData && (now - state.weather.lastUpdated < 3600.0);
-                std::wstring wIcon = L"🌡️"; std::wstring wText = L"Weather unavailable";
-                if (hasWeather) {
-                    wText = state.weather.weatherDesc;
-                    GetWeatherIconAndText(state.weather.weatherCode, wIcon, wText);
-                }
-                DrawWeatherDashboard(state, rect, settings, now, 1.0f, hasWeather, wIcon, wText);
-            } else if (activeTabId == 3) {
                 DrawHardwareMonitorDashboard(state, rect, settings, 1.0f);
             } else if (activeTabId == 4) {
                 DrawFileTrayDashboard(state, rect, settings, 1.0f);
@@ -18030,6 +18113,7 @@ class Renderer {
                                                 lyricsCx + lyricsW * 0.5f, rect.top + lyricsH),
                                     settings, 1.0f);
             }
+                DrawPersonalSectionLinks(rect,settings,activeTabId);
             };  // end drawTabContent
 
             DrawTabTransition(0, tabIdx, activeTabs, rect, now, drawTabContent);
@@ -18040,7 +18124,7 @@ class Renderer {
 
         // Collapsed UI
         if (collapsedAlpha > 0.01f && mask && layer && !g_trayDragOver.load(std::memory_order_relaxed)) {
-            if (expandedAlpha <= 0.01f && !g_pinnedExpanded.load() && !g_clickExpanded.load()) { g_idleTab = 0; ResetTabTransition(); }
+            if (expandedAlpha <= 0.01f && !g_pinnedExpanded.load() && !g_clickExpanded.load()) { ResetTabTransition(); }
             target_->PushLayer(D2D1::LayerParameters(rect, mask.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), collapsedAlpha, nullptr, D2D1_LAYER_OPTIONS_NONE), layer);;
 
             const float cy = (rect.top + rect.bottom) * 0.5f;
@@ -18097,7 +18181,7 @@ class Renderer {
             // player shows.
             if (clockSection > 0.0f) {
                 SYSTEMTIME local = {};
-                GetLocalTime(&local);
+                PersonalDisplayTime(&local,state.weather);
                 const std::wstring clockText = FormatIslandTime(local, settings.clockFollowSystem,
                                                                 settings.use24HourClock,
                                                                 settings.showSeconds);
@@ -23739,10 +23823,7 @@ void PasteIntoFileTray(HWND hwnd) {
         SaveFileTray();
     }
 
-    const int tab = FileTrayTabIndex(GetSettingsCopy());
-    if (tab >= 0) {
-        g_idleTab = tab;
-    }
+    if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
     g_clickExpanded = true;
     g_layoutDirty = true;
     TriggerNudge();
@@ -24008,10 +24089,8 @@ class TrayDropTarget final : public IDropTarget {
         }
 
         if (accept_) {
+            PersonalSelectPage(4,false);
             tab_ = FileTrayTabIndex(GetSettingsCopy());
-            if (tab_ >= 0) {
-                g_idleTab = tab_;
-            }
             g_trayDragOver = true;
             g_clickExpanded = true;
             g_layoutDirty = true;
@@ -24025,7 +24104,7 @@ class TrayDropTarget final : public IDropTarget {
 
     STDMETHODIMP DragOver(DWORD, POINTL, DWORD* effect) override {
         if (accept_ && tab_ >= 0) {
-            g_idleTab = tab_;  // stay on the tray while the island expands
+            if(g_personalSection.load()!=8 || g_personalToolsPage.load()!=4) PersonalSelectPage(4,false);
         }
         if (effect) {
             *effect = accept_ ? PickEffect(*effect) : DROPEFFECT_NONE;
@@ -24066,10 +24145,7 @@ class TrayDropTarget final : public IDropTarget {
                 AddTextToFileTray(text);
                 SaveFileTray();
             }
-            const int tab = FileTrayTabIndex(GetSettingsCopy());
-            if (tab >= 0) {
-                g_idleTab = tab;
-            }
+            if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
             g_clickExpanded = true;
             g_layoutDirty = true;
             TriggerNudge();
@@ -24197,6 +24273,105 @@ bool PersonalBrowserTabs(POINT screen, bool enabled) {
     }
     return browser;
 }
+struct PersonalCityDialogState { std::wstring value; };
+INT_PTR CALLBACK PersonalCityDialogProc(HWND dialog,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_INITDIALOG) {
+        auto* state=reinterpret_cast<PersonalCityDialogState*>(lp);
+        SetWindowLongPtrW(dialog,DWLP_USER,reinterpret_cast<LONG_PTR>(state));
+        SetDlgItemTextW(dialog,100,state->value.c_str());
+        SendDlgItemMessageW(dialog,100,EM_SETLIMITTEXT,150,0);
+        SendDlgItemMessageW(dialog,100,EM_SETSEL,0,-1);
+        SetFocus(GetDlgItem(dialog,100)); return FALSE;
+    }
+    if(msg==WM_COMMAND && LOWORD(wp)==IDOK) {
+        wchar_t text[160]={}; GetDlgItemTextW(dialog,100,text,ARRAYSIZE(text));
+        std::wstring city=text;
+        const auto first=city.find_first_not_of(L" \t\r\n");
+        if(first==std::wstring::npos) { MessageBeep(MB_ICONWARNING); return TRUE; }
+        city=city.substr(first,city.find_last_not_of(L" \t\r\n")-first+1);
+        auto* state=reinterpret_cast<PersonalCityDialogState*>(GetWindowLongPtrW(dialog,DWLP_USER));
+        if(state) state->value=city;
+        EndDialog(dialog,IDOK); return TRUE;
+    }
+    if(msg==WM_CLOSE || (msg==WM_COMMAND && LOWORD(wp)==IDCANCEL)) { EndDialog(dialog,IDCANCEL); return TRUE; }
+    return FALSE;
+}
+bool PersonalChooseCity(HWND owner,std::wstring& city) {
+    // Standard Win32 dialog template, built without resource files. No new dependencies.
+    std::vector<WORD> data;
+    auto word=[&](WORD v){data.push_back(v);};
+    auto dword=[&](DWORD v){word(static_cast<WORD>(v));word(static_cast<WORD>(v>>16));};
+    auto text=[&](const wchar_t* v){while(*v) word(static_cast<WORD>(*v++));word(0);};
+    dword(WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT|DS_CENTER); dword(0);
+    word(4);word(0);word(0);word(250);word(78);word(0);word(0);
+    text(PersonalLabel(L"Weather location",L"Город для погоды"));word(9);text(L"Segoe UI");
+    auto item=[&](DWORD style,WORD x,WORD y,WORD w,WORD h,WORD id,WORD cls,const wchar_t* title){
+        if(data.size()%2) word(0);
+        dword(style|WS_CHILD|WS_VISIBLE);dword(0);word(x);word(y);word(w);word(h);word(id);
+        word(0xffff);word(cls);text(title);word(0);
+    };
+    item(SS_LEFT,8,7,234,13,0xffff,0x0082,PersonalLabel(L"City, optional country code (e.g. Gdansk, PL)",L"Город, код страны (например Gdansk, PL)"));
+    item(WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,8,23,234,15,100,0x0081,L"");
+    item(WS_TABSTOP|BS_DEFPUSHBUTTON,132,52,52,16,IDOK,0x0080,PersonalLabel(L"Save",L"Сохранить"));
+    item(WS_TABSTOP|BS_PUSHBUTTON,190,52,52,16,IDCANCEL,0x0080,PersonalLabel(L"Cancel",L"Отмена"));
+    // Ensure the base address is DWORD-aligned, as required by DLGTEMPLATE.
+    std::vector<DWORD> aligned((data.size()+1)/2); memcpy(aligned.data(),data.data(),data.size()*sizeof(WORD));
+    PersonalCityDialogState state{city};
+    const INT_PTR result=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(aligned.data()),owner,PersonalCityDialogProc,reinterpret_cast<LPARAM>(&state));
+    if(result!=IDOK) return false;
+    city=std::move(state.value); return true;
+}
+void PersonalRefreshWeather() {
+    ++g_personalWeatherRevision;
+    { std::lock_guard lock(g_stateMutex); g_state.weather=WeatherSnapshot{}; }
+    if(g_settingsChangedEvent) SetEvent(g_settingsChangedEvent);
+    g_layoutDirty=true;
+}
+void PersonalWeatherMenu(HWND hwnd) {
+    auto settings=GetSettingsCopy();
+    HMENU menu=CreatePopupMenu(); if(!menu) return;
+    AppendMenuW(menu,MF_STRING|(!settings.weatherCity.empty()?MF_CHECKED:0),1,PersonalLabel(L"Choose city...",L"Выбрать город..."));
+    AppendMenuW(menu,MF_STRING|(settings.weatherCity.empty()?MF_CHECKED:0),2,PersonalLabel(L"Automatic by IP (VPN-dependent)",L"Авто по IP (зависит от VPN)"));
+    AppendMenuW(menu,MF_STRING,3,PersonalLabel(L"Refresh weather",L"Обновить погоду"));
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(menu,MF_STRING|(!g_personalCityClock.load()?MF_CHECKED:0),4,PersonalLabel(L"Clock: Windows time",L"Часы: время Windows"));
+    AppendMenuW(menu,MF_STRING|(g_personalCityClock.load()?MF_CHECKED:0),5,PersonalLabel(L"Clock: weather city's time",L"Часы: время города погоды"));
+    AppendMenuW(menu,MF_STRING,6,PersonalLabel(L"Windows time settings",L"Настройки времени Windows"));
+    AppendMenuW(menu,MF_STRING,7,PersonalLabel(L"Use Windhawk city setting",L"Город из настроек Windhawk"));
+    POINT pt{}; GetCursorPos(&pt); SetForegroundWindow(hwnd);
+    const UINT cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+    DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
+    if(cmd==1) {
+        std::wstring city=settings.weatherCity;
+        if(PersonalChooseCity(hwnd,city)) {
+            if(Wh_SetStringValue(L"PersonalWeatherCity",city.c_str())) {
+                Wh_SetIntValue(L"PersonalWeatherSource",1); LoadSettings(); PersonalRefreshWeather();
+            }
+        }
+    } else if(cmd==2||cmd==7) { Wh_SetIntValue(L"PersonalWeatherSource",cmd==2?2:0); LoadSettings(); PersonalRefreshWeather(); }
+    else if(cmd==3) PersonalRefreshWeather();
+    else if(cmd==4||cmd==5) { g_personalCityClock=(cmd==5); Wh_SetIntValue(L"PersonalCityClock",cmd==5?1:0); }
+    else if(cmd==6) ShellExecuteW(nullptr,L"open",L"ms-settings:dateandtime",nullptr,nullptr,SW_SHOWNORMAL);
+    g_layoutDirty=true;
+}
+
+void PersonalApplyGameCommand(HWND hwnd,UINT cmd) {
+    const auto settings=GetSettingsCopy();
+    if(cmd<50||cmd>57) return;
+
+        if(cmd==50) { Wh_SetIntValue(L"PersonalGameOverlayOverride",(settings.gameOverlay || g_gameOverlayPinned.load())?0:1); Wh_SetIntValue(L"GameOverlayPinned",0); }
+        else if(cmd==51) Wh_SetIntValue(L"PersonalGameFps",settings.gameOverlayShowFps?0:1);
+        else if(cmd==52) Wh_SetIntValue(L"PersonalGameCpu",settings.gameOverlayShowCpu?0:1);
+        else if(cmd==53) Wh_SetIntValue(L"PersonalGameGpu",settings.gameOverlayShowGpu?0:1);
+        else if(cmd==54) Wh_SetIntValue(L"PersonalGameRam",settings.gameOverlayShowRam?0:1);
+        else if(cmd==55) Wh_SetIntValue(L"PersonalGameDisk",settings.gameOverlayShowDisk?0:1);
+        else if(cmd==56) Wh_SetIntValue(L"PersonalGameCompact",settings.gameOverlayCompact?0:1);
+        else if(cmd==57) Wh_SetIntValue(L"PersonalFullscreenOverride",settings.autoHideFullscreen?0:1);
+        LoadSettings();
+        g_layoutDirty=true;
+    (void)hwnd;
+}
+
 void PersonalToolsMenu(HWND hwnd, int section) {
     const auto settings=GetSettingsCopy();
     const auto history=settings.personalClipboard?g_personalClipboard:std::vector<std::wstring>{};
@@ -24321,17 +24496,7 @@ void PersonalToolsMenu(HWND hwnd, int section) {
         TriggerNudge();
     }
     else if(cmd==36) ShellExecuteW(nullptr,L"open",L"ms-settings:notifications",nullptr,nullptr,SW_SHOWNORMAL);
-    else if(cmd>=50 && cmd<=57) {
-        if(cmd==50) { Wh_SetIntValue(L"PersonalGameOverlayOverride",(settings.gameOverlay || g_gameOverlayPinned.load())?0:1); Wh_SetIntValue(L"GameOverlayPinned",0); }
-        else if(cmd==51) Wh_SetIntValue(L"PersonalGameFps",settings.gameOverlayShowFps?0:1);
-        else if(cmd==52) Wh_SetIntValue(L"PersonalGameCpu",settings.gameOverlayShowCpu?0:1);
-        else if(cmd==53) Wh_SetIntValue(L"PersonalGameGpu",settings.gameOverlayShowGpu?0:1);
-        else if(cmd==54) Wh_SetIntValue(L"PersonalGameRam",settings.gameOverlayShowRam?0:1);
-        else if(cmd==55) Wh_SetIntValue(L"PersonalGameDisk",settings.gameOverlayShowDisk?0:1);
-        else if(cmd==56) Wh_SetIntValue(L"PersonalGameCompact",settings.gameOverlayCompact?0:1);
-        else if(cmd==57) Wh_SetIntValue(L"PersonalFullscreenOverride",settings.autoHideFullscreen?0:1);
-        LoadSettings();
-    }
+    else if(cmd>=50 && cmd<=57) PersonalApplyGameCommand(hwnd,cmd);
     else if(cmd==31) {
         if(g_personalGame.load()) { g_personalGame=false; g_manuallyHidden=false; }
         else if(PersonalConfirmHide(hwnd)) { g_personalGame=true; g_manuallyHidden=true; }
@@ -24438,10 +24603,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
 
             // Jump to the shelf so the drop is visibly acknowledged.
-            const int trayTab = FileTrayTabIndex(GetSettingsCopy());
-            if (trayTab >= 0) {
-                g_idleTab = trayTab;
-            }
+            if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
             g_layoutDirty = true;
             return 0;
         }
@@ -25023,25 +25185,64 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 const MediaContentPoint cp = MediaContentFromClient(xPos, yPos);
                 if (cp.valid && cp.height > 150 && !gameMetricsPresent && !kinds.empty() && (kinds[0]==IslandKind::Idle || kinds[0]==IslandKind::Media)) {
                     const bool mediaPageContext=kinds[0]==IslandKind::Media;
-                    const int total=ActiveTabCount(GetSettingsCopy());
+                    const auto settings=GetSettingsCopy();
+                    const int total=ActiveTabCount(settings);
                     if(total>1 && cp.x>=cp.width-18 && cp.x<=cp.width) {
                         const float startY=cp.height*0.5f-9.0f*(total-1)*0.5f;
                         const int dot=static_cast<int>(std::lround((cp.y-startY)/9.0f));
                         if(dot>=0 && dot<total && std::fabs(cp.y-(startY+9.0f*dot))<=5.0f) {
-                            g_idleTab=dot; g_clickExpanded=true;
+                            PersonalSelectIndex(dot,settings); g_clickExpanded=true;
                             g_personalPageUntil=NowSeconds()+0.8; g_layoutDirty=true; return 0;
                         }
                     }
-                    if(currentTab==PersonalTabStart(GetSettingsCopy())+2) {
-                        const bool right=cp.x>cp.width*0.5f;
-                        const int section=cp.y>=38 && cp.y<=86?(right?3:2):cp.y>=94 && cp.y<=142?(right?4:1):cp.y>=148?(right?6:5):0;
-                        PersonalToolsMenu(hwnd,section); return 0;
-                    }
-                    const int home=total-1;
-                    if(currentTab==home && cp.y>=145 && cp.y<=170 && cp.x>=22 && cp.x<=cp.width-25) {
-                        const float nw=(cp.width-22-25-12)/4;
-                        const int cell=ClampInt(static_cast<int>((cp.x-22)/(nw+4)),0,3);
-                        PersonalOpenPage(cell==2 && !mediaPageContext?5:cell+1,mediaPageContext,GetSettingsCopy()); return 0;
+                    const int page=PersonalCurrentPage(settings);
+                    const float left=22,right=cp.width-25,w=(right-left-8)*0.5f;
+                    if(cp.x>=left && cp.x<=right) {
+                        if(page==0 && cp.x<=115 && cp.y>=cp.height-40 && cp.y<=cp.height-20) { PersonalOpenPage(3,mediaPageContext,settings); return 0; }
+                        if(page==4 && cp.x<=145 && cp.y>=14 && cp.y<=38) { PersonalOpenPage(8,mediaPageContext,settings); return 0; }
+                        if(page==5 && cp.x<=170 && cp.y>=12 && cp.y<=37) { PersonalOpenPage(12,mediaPageContext,settings); return 0; }
+                        if(cp.y>=7 && cp.y<=29 && cp.x>=right-113) {
+                            if(page==7) { PersonalWeatherMenu(hwnd); return 0; }
+                            if(page==3) { PersonalOpenPage(0,mediaPageContext,settings); return 0; }
+                            if(page==6||page==10) { PersonalOpenPage(2,mediaPageContext,settings); return 0; }
+                            if(page==2) {
+                                HMENU m=CreatePopupMenu(); if(m) {
+                                    AppendMenuW(m,MF_STRING,1,PersonalLabel(L"Network",L"Сеть"));
+                                    AppendMenuW(m,MF_STRING,2,PersonalLabel(L"Disks",L"Диски"));
+                                    POINT pt{};GetCursorPos(&pt);SetForegroundWindow(hwnd);
+                                    UINT command=TrackPopupMenu(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+                                    DestroyMenu(m);PostMessageW(hwnd,WM_NULL,0,0);
+                                    if(command==1||command==2) PersonalOpenPage(command==1?6:10,mediaPageContext,settings);
+                                } return 0;
+                            }
+                        }
+                        if(page==8) {
+                            const bool rightCol=cp.x>=left+w+8;
+                            if(cp.x<=left+w || rightCol) {
+                                if(cp.y>=32&&cp.y<=71) { PersonalToolsMenu(hwnd,rightCol?3:2);return 0; }
+                                if(cp.y>=78&&cp.y<=117) { PersonalToolsMenu(hwnd,rightCol?4:1);return 0; }
+                                if(cp.y>=124&&cp.y<=163) {
+                                    if(!rightCol) PersonalToolsMenu(hwnd,5);
+                                    else if(settings.fileTrayModule) PersonalOpenPage(4,mediaPageContext,settings);
+                                    return 0;
+                                }
+                            }
+                        }
+                        if(page==11) {
+                            const float cw=(right-left-12)/3;
+                            if(cp.y>=34&&cp.y<=107) {
+                                const int row=cp.y>=74?1:0;
+                                const int col=ClampInt(static_cast<int>((cp.x-left)/(cw+6)),0,2);
+                                const float x=left+col*(cw+6), y=34+row*40;
+                                if(cp.x<=x+cw&&cp.y>=y&&cp.y<=y+33) PersonalApplyGameCommand(hwnd,51+row*3+col);
+                                return 0;
+                            }
+                            if(cp.y>=114&&cp.y<=147) {
+                                if(cp.x<=left+w) PersonalApplyGameCommand(hwnd,50);
+                                else if(cp.x>=left+w+8) PersonalApplyGameCommand(hwnd,57);
+                                return 0;
+                            }
+                        }
                     }
                 }
 
@@ -25288,6 +25489,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         case WM_RBUTTONUP: {
+            const auto cp=MediaContentFromClient(GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam));
+            if(cp.valid && cp.height>150 && PersonalCurrentPage(GetSettingsCopy())==11) { PersonalToolsMenu(hwnd,6); return 0; }
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ClientToScreen(hwnd, &pt);
             ShowContextMenu(hwnd, pt);
@@ -25419,6 +25622,9 @@ DWORD WINAPI RenderThreadProc(void*) {
 
     ApplyHideShowHotkey();
     g_personalQuiet=Wh_GetIntValue(L"PersonalQuiet",0)!=0;
+    g_personalCityClock=Wh_GetIntValue(L"PersonalCityClock",0)!=0;
+    const int savedPage=Wh_GetIntValue(L"PersonalLastPageV4",3);
+    PersonalSelectPage(savedPage>=0 && savedPage<=12?savedPage:3,false);
 
     if (GetSettingsCopy().autoHideIdleSeconds == 0) {
         g_manuallyHidden = false;
@@ -25712,6 +25918,10 @@ DWORD WINAPI RenderThreadProc(void*) {
             frameSettings.lyrics && frameSettings.media && snapshot.media.available && !MediaExpandBlocked(snapshot.media),
             std::memory_order_relaxed);
         Activity primary = ActivityForKind(kinds[0], frameSettings, snapshot);
+        if(primary.kind==IslandKind::Idle || primary.kind==IslandKind::Media) {
+            const bool mediaContext=primary.kind==IslandKind::Media;
+            if(g_personalMediaContext.exchange(mediaContext)!=mediaContext) g_layoutDirty=true;
+        }
         std::optional<Activity> secondary;
         if (kinds.size() >= 2) {
             secondary = ActivityForKind(kinds[1], frameSettings, snapshot);
@@ -25900,12 +26110,12 @@ DWORD WINAPI RenderThreadProc(void*) {
         // Hoisted out of the poll block below because two decisions need it: whether
         // to sample the expensive GPU and network counters at all, and whether a
         // change in those numbers is worth repainting for.
-        const int metricTabIdx = NormalizedTabIndex(frameSettings);
-        const bool onHardwareMonitorTab = (metricTabIdx == HardwareMonitorTabIndex(frameSettings) || metricTabIdx == PersonalTabStart(frameSettings));
+        const int metricPage=PersonalCurrentPage(frameSettings);
+        const bool onHardwareMonitorTab = metricPage==2 || metricPage==6 || metricPage==10;
         const bool hwMonitorVisible = (primary.kind == IslandKind::Idle || primary.kind == IslandKind::Media) &&
             !isFullscreen && !gameMetricsPresent && (pinned || isHoverExpanded) && onHardwareMonitorTab;
         const bool gameOverlayVisible = gameMetricsPresent && !isFullscreen && !stripActive;
-        const bool personalSummaryVisible=(primary.kind==IslandKind::Idle || primary.kind==IslandKind::Media) && !isFullscreen && !gameMetricsPresent && (pinned || isHoverExpanded) && (metricTabIdx==PersonalTabStart(frameSettings)+3 || metricTabIdx==ActiveTabCount(frameSettings)-1);
+        const bool personalSummaryVisible=(primary.kind==IslandKind::Idle || primary.kind==IslandKind::Media) && !isFullscreen && !gameMetricsPresent && (pinned || isHoverExpanded) && PersonalGroup(metricPage)==3;
         const bool systemMetricsVisible = hwMonitorVisible || gameOverlayVisible || personalSummaryVisible;
 
         if (frameSettings.brightness && !pollBusy && now >= nextBrightnessPoll) {
@@ -25914,7 +26124,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         }
 
         if (!pollBusy && !stripActive && now >= nextSystemPoll) {
-            const bool needGpuStats = gameOverlayVisible || (hwMonitorVisible && metricTabIdx==HardwareMonitorTabIndex(frameSettings));
+            const bool needGpuStats = gameOverlayVisible || (hwMonitorVisible && metricPage==2);
             const bool needNetStats = hwMonitorVisible;
 
             UpdateSystemSnapshot(needGpuStats, needNetStats);
@@ -26242,8 +26452,8 @@ DWORD WINAPI RenderThreadProc(void*) {
              (primary.kind == IslandKind::Media && frameSettings.mediaPillClock));
         if (clockOnScreen && !isHidden) {
             SYSTEMTIME local = {};
-            GetLocalTime(&local);
-            if (local.wMinute != prevTime.wMinute) {
+            PersonalDisplayTime(&local,snapshot.weather);
+            if (local.wMinute != prevTime.wMinute || local.wHour != prevTime.wHour || local.wDay != prevTime.wDay) {
                 needsRender = true;
                 prevTime = local;
             }
@@ -26272,7 +26482,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             shownSecond = static_cast<int>(std::ceil(snapshot.timer.endsAt - now));
         } else if (clockOnScreen && frameSettings.showSeconds && !isHidden) {
             SYSTEMTIME st = {};
-            GetLocalTime(&st);
+            PersonalDisplayTime(&st,snapshot.weather);
             shownSecond = st.wSecond;
         }
         static int s_prevShownSecond = -1;
@@ -26363,7 +26573,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             prevCtrlHoverCT = ctrlHoverCT;
         }
 
-        if ((pinned || isHoverExpanded) && metricTabIdx==PersonalTabStart(frameSettings)+2 && g_personalWatchRunning) {
+        if ((pinned || isHoverExpanded) && metricPage==8 && g_personalWatchRunning) {
             static int lastWatchSecond=-1;
             int watchSecond=static_cast<int>(g_personalWatchElapsed+now-g_personalWatchStart);
             if (watchSecond!=lastWatchSecond) { needsRender=true; lastWatchSecond=watchSecond; }

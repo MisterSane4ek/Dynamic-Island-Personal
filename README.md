@@ -2,14 +2,16 @@
 
 An unofficial personal edition of [Dynamic Island for Windows](https://github.com/devcode90/Dynamic-Island-for-Windows) by Himanshu and upstream contributors. Native Direct2D desktop overlay for Windhawk.
 
-**Development preview — 2.1.0 Beta 3.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+**Development preview — 2.1.0 Beta 4.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
 
-## Beta 3 controls
+## Beta 4 controls
 
-- **Quick tools → Gaming** or right-click → Gaming controls: toggle the existing metrics overlay, FPS, CPU, GPU, RAM, disk, compact mode and fullscreen hiding. Exclusive fullscreen overlays are not guaranteed. The metrics strip is shown during idle activity; active media retains priority.
-- **Modes → Mute island notifications** persists across restarts and suppresses notification and clipboard popups in the island. It does not mute Windows or Telegram's own notifications; open Windows notification settings from the same menu.
-- Hiding from the menu confirms the actual registered restore hotkey. Enable that shortcut first.
-- Obsidian uses graphite/black surfaces, warm orange accents, muted red warnings and distinct monitoring colors. Other themes and album-art accent mode remain available.
+- **Navigation:** five permanent sections when weather and hardware modules are enabled, plus Media when active. Scroll or click the original pagination dots. The last section/subview is remembered on collapse and across restarts. If a selected module is temporarily unavailable the clock is shown without discarding the saved selection.
+- **Clock:** click Calendar; click the return button inside the calendar date card. System opens Network / Disks from its header; Tools opens File Tray. The File Tray and Lyrics headings return to their parent views. Right-click > Pages gives direct access to every subview.
+- **Gaming:** a separate dashboard with clickable FPS, CPU, GPU, RAM, DISK, compact, overlay and fullscreen hiding buttons. Right-click for additional settings; when the compact overlay is enabled, use the context menu to change or disable it. Exclusive fullscreen overlays are not guaranteed.
+- **Weather:** click City / time, choose a fixed city (for example `Gdansk, PL`), automatic IP location, or the Windhawk city setting. A fixed city uses Open-Meteo geocoding rather than VPN IP. The current conditions and three-day forecast share one page. Refresh clears stale results and ignores in-flight replies for previous locations.
+- **Clock source:** Windows time is the default; optionally use the weather location's UTC offset, when a fresh forecast provides it. If unavailable, the clock falls back to Windows time. No Windows GPS/location API or automatic Windows timezone changes are included.
+- Island-only notification mute, palette, and hide confirmation from Beta 3 are retained. Windows/Telegram notifications outside the island require their own settings.
 
 ## Personal edition additions
 
@@ -68,7 +70,7 @@ The Dynamic Island intelligently expands to display context-aware dashboards. Yo
 
 ## ⚙️ Usage & Settings
 
-- **Hover & Scroll:** Hover over the island to seamlessly expand it. Use your mouse scroll wheel to swipe between the Media, Calendar, Weather, Hardware Monitor, File Tray, and Lyrics tabs.
+- **Hover & Scroll:** Hover over the island to seamlessly expand it. Use the mouse wheel or pagination dots to switch sections. Nested views are accessible from the corresponding dashboards or right-click > Pages.
 - **File Tray:** Enable the File Tray module, then drag files onto the island. It jumps to the shelf to confirm the drop. Click a row to open that file, drag a row out to drop the file into any folder or app, or press the small ✕ on a row to remove just that file. The bin button in the header clears the whole shelf.
 - **Lyrics on the Collapsed Island:** Right-click the island and tick "Show lyrics on collapsed island". This choice is remembered across restarts. Long lines pan across as they are sung.
 - **Cross-Source Media Switching:** If multiple apps are playing media at the same time, you can smoothly swap between their active playback controls directly from the island without opening the apps.

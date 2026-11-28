@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0-beta.4
+
+- Persist selected section and subview by stable ID; do not reset on collapse or track change.
+- Group clock/calendar, system/network/disks, and tools/File Tray; media/lyrics share a section.
+- Dedicated interactive gaming dashboard and compact right-click controls.
+- Combined current weather and forecast, manual city with optional ISO country code, IP mode and refresh.
+- Optional forecast-city clock; Windows time fallback. Windows Location API is not implemented.
+- Adjusted card spacing and navigation link geometry.
+- Windows compilation and visual/runtime verification pending.
+
 ## 2.1.0-beta.3
 
 - Persistent island-only notification mute with listener and shell capture checks.
