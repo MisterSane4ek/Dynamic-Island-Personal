@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0-beta.3
+
+- Persistent island-only notification mute with listener and shell capture checks.
+- Gaming controls menu and configurable metrics; hide confirmation with restore shortcut.
+- Warm Obsidian palette and distinct metric colors.
+- Windows compilation and runtime validation pending.
+
 ## 2.1.0-beta.2
 
 - Refined theme card contrast, hardware label readability, clock glow and date contrast.

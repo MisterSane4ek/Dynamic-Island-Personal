@@ -2,7 +2,7 @@
 // @id              dynamic-island-personal
 // @name            Dynamic Island for Windows (Personal)
 // @description     Personal edition: dashboard, media, network, forecast, disks, quick tools, and existing Dynamic Island activities.
-// @version         2.1.0-beta.2
+// @version         2.1.0-beta.3
 // @author          Himanshu
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
@@ -14,9 +14,11 @@
 /*
 # Dynamic Island Personal
 
+Beta 3: warm Obsidian palette, Gaming controls in right-click menu and Quick tools, persistent island-only notification mute, and hide confirmation with the registered restore shortcut. Windows/Telegram notifications outside the island require their own settings.
+
 An unofficial personal edition of [Dynamic Island for Windows](https://github.com/devcode90/Dynamic-Island-for-Windows) by Himanshu and upstream contributors. Native Direct2D desktop overlay for Windhawk.
 
-**Development preview — 2.1.0 Beta 2.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+**Development preview — 2.1.0 Beta 3.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
 
 ## Personal edition additions
 
@@ -333,7 +335,7 @@ We love community contributions! To ensure high-quality updates, please follow t
       - auto: Auto, from album art
       - system: System (Device Accent)
       - custom: Custom hex
-  - CustomAccentHex: "#4cc9f0"
+  - CustomAccentHex: "#FF9F43"
     $name: Custom accent hex
     $description: The hex color to use when the accent mode is set to Custom.
   - CalendarAccent: red
@@ -1195,7 +1197,7 @@ struct ThemePalette {
 };
 
 static constexpr ThemePalette kThemePalettes[] = {
-    {L"obsidian",  L"Obsidian (Default)", L"#08080A", L"#FFFFFF", L"#9B9BA5", L"#1E1E22"},
+    {L"obsidian",  L"Obsidian (Default)", L"#101012", L"#F5F5F7", L"#A7A7AE", L"#252528"},
     {L"graphite",  L"Graphite",           L"#1C1C1E", L"#FFFFFF", L"#A8A8AE", L"#323236"},
     {L"slate",     L"Slate",              L"#111721", L"#E9EEF6", L"#92A2B8", L"#232C3A"},
     {L"nord",      L"Nord",               L"#2E3440", L"#ECEFF4", L"#A7B0C0", L"#3B4252"},
@@ -1985,6 +1987,10 @@ std::mutex g_bluetoothBatteryCacheMutex;
 std::unordered_map<std::wstring, int> g_bluetoothBatteryCache;  // Bluetooth device Id -> last known battery percent (-1 = never learned)
 std::atomic<uint64_t> g_bluetoothConnectGeneration = 0;
 std::atomic<bool> g_isDnDActive = false;
+// Manual island quiet mode is independent of the Windows setting.
+bool PersonalNotificationsMuted(const Settings& settings) {
+    return g_personalQuiet.load() || (settings.notificationRespectDnD && g_isDnDActive.load());
+}
 void* g_wnfDndSubscription = nullptr;
 
 std::atomic<bool> g_gameOverlayPinned{false};
@@ -3501,11 +3507,17 @@ void LoadSettings() {
 
     // ── Game overlay options (#25) ───────────────────────────────────────────
     next.gameOverlayShowFps = Wh_GetIntSetting(L"Modules.GameOverlayShowFps") != 0;
+    next.gameOverlayShowFps=Wh_GetIntValue(L"PersonalGameFps",next.gameOverlayShowFps?1:0)!=0;
     next.gameOverlayShowCpu = Wh_GetIntSetting(L"Modules.GameOverlayShowCpu") != 0;
+    next.gameOverlayShowCpu=Wh_GetIntValue(L"PersonalGameCpu",next.gameOverlayShowCpu?1:0)!=0;
     next.gameOverlayShowGpu = Wh_GetIntSetting(L"Modules.GameOverlayShowGpu") != 0;
+    next.gameOverlayShowGpu=Wh_GetIntValue(L"PersonalGameGpu",next.gameOverlayShowGpu?1:0)!=0;
     next.gameOverlayShowRam = Wh_GetIntSetting(L"Modules.GameOverlayShowRam") != 0;
+    next.gameOverlayShowRam=Wh_GetIntValue(L"PersonalGameRam",next.gameOverlayShowRam?1:0)!=0;
     next.gameOverlayShowDisk = Wh_GetIntSetting(L"Modules.GameOverlayShowDisk") != 0;
+    next.gameOverlayShowDisk=Wh_GetIntValue(L"PersonalGameDisk",next.gameOverlayShowDisk?1:0)!=0;
     next.gameOverlayCompact = Wh_GetIntSetting(L"Modules.GameOverlayCompact") != 0;
+    next.gameOverlayCompact=Wh_GetIntValue(L"PersonalGameCompact",next.gameOverlayCompact?1:0)!=0;
     next.tintOpacity = Clamp(Wh_GetIntSetting(L"Themes.TintIntensity") / 100.0f, 0.0f, 1.0f);
     const int settingOpacity = Wh_GetIntSetting(L"Themes.PillOpacity");
     const int localOpacity = Wh_GetIntValue(L"PillOpacityOverride", -1);
@@ -3516,6 +3528,7 @@ void LoadSettings() {
     next.pillOpacity = Clamp((localOpacity >= 0 ? localOpacity : settingOpacity) / 100.0f,
                              0.35f, 1.0f);
     next.gameOverlay = Wh_GetIntSetting(L"Modules.GameOverlay") != 0;
+    next.gameOverlay=Wh_GetIntValue(L"PersonalGameOverlayOverride",next.gameOverlay?1:0)!=0;
     next.showMetricText = Wh_GetIntSetting(L"Modules.ShowMetricText") != 0;
     next.weather = Wh_GetIntSetting(L"Modules.Weather") != 0;
     next.weatherCity = GetStringSettingWithFallback(L"Modules.WeatherCity", L"Weather.WeatherCity", L"CalendarWeather.WeatherCity");
@@ -6265,7 +6278,7 @@ DWORD WINAPI NotificationThreadProc(void*) {
                             // Immediately mark as seen so we don't process it again
                             seenIds.insert(id);
 
-                            if (GetSettingsCopy().notificationRespectDnD && g_isDnDActive.load()) {
+                            if (PersonalNotificationsMuted(GetSettingsCopy())) {
                                 continue;
                             }
 
@@ -6324,6 +6337,7 @@ DWORD WINAPI NotificationThreadProc(void*) {
 
                             {
                                 std::lock_guard lock(g_stateMutex);
+                                if (g_personalQuiet.load()) continue;
                                 g_state.notification = std::move(snapshot);
                             }
                             TriggerNudge();
@@ -9916,6 +9930,7 @@ bool IsLikelyToastWindow(HWND hwnd, const wchar_t* className, const wchar_t* tit
 }
 
 void CaptureShellNotification(HWND hwnd) {
+    if (PersonalNotificationsMuted(GetSettingsCopy())) return;
     // Grace period: ignore notifications that fire in the first 3 seconds after
     // the mod starts. sihost.exe gets injected while system windows are still
     // settling, which causes false positives (e.g. Snipping Tool windows).
@@ -9948,6 +9963,7 @@ void CaptureShellNotification(HWND hwnd) {
 
     {
         std::lock_guard lock(g_stateMutex);
+        if (g_personalQuiet.load()) return;
         g_state.notification = std::move(notification);
     }
     TriggerNudge();
@@ -10013,7 +10029,7 @@ void CaptureShellNotification(HWND hwnd) {
                                     resolvedIcon = FindAppIconByName(appName, 64);
                                 }
                                 std::lock_guard lock(g_stateMutex);
-                                if (g_state.notification.active) {
+                                if (!g_personalQuiet.load() && g_state.notification.active) {
                                     if (!appName.empty()) {
                                         g_state.notification.app = appName;
                                         if (resolvedIcon) {
@@ -12823,6 +12839,23 @@ void PersonalPagesMenu(HWND hwnd,bool mediaActive) {
     DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
     if(cmd>=5000 && cmd<5008) PersonalOpenPage(static_cast<int>(cmd-5000),mediaActive,settings);
 }
+bool PersonalConfirmHide(HWND hwnd) {
+    if(!g_hotkeyRegistered) {
+        MessageBoxW(hwnd,PersonalLabel(L"Enable the Hide/Show shortcut in Windhawk first.",L"Сначала включи горячую клавишу показа и скрытия в Windhawk."),L"Dynamic Island",MB_OK|MB_ICONINFORMATION);
+        return false;
+    }
+    std::wstring key;
+    if(g_registeredHotkeyModifiers & MOD_CONTROL) key+=L"Ctrl + ";
+    if(g_registeredHotkeyModifiers & MOD_ALT) key+=L"Alt + ";
+    if(g_registeredHotkeyModifiers & MOD_SHIFT) key+=L"Shift + ";
+    if(g_registeredHotkeyModifiers & MOD_WIN) key+=L"Win + ";
+    UINT vk=g_registeredHotkeyVk;
+    if((vk>=L'A' && vk<=L'Z') || (vk>=L'0' && vk<=L'9')) key+=static_cast<wchar_t>(vk);
+    else if(vk>=VK_F1 && vk<=VK_F24) key+=L"F"+std::to_wstring(vk-VK_F1+1);
+    else { wchar_t label[64]{}; if(GetKeyNameTextW(static_cast<LONG>(MapVirtualKeyW(vk,MAPVK_VK_TO_VSC)<<16),label,64)>0) key+=label; else key+=L"VK "+std::to_wstring(vk); }
+    std::wstring prompt=std::wstring(PersonalLabel(L"Hide the island? Restore with: ",L"Скрыть островок? Вернуть можно клавишами: "))+key;
+    return MessageBoxW(hwnd,prompt.c_str(),L"Dynamic Island",MB_YESNO|MB_ICONQUESTION)==IDYES;
+}
 void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     bool timerActive = false;
     bool timerRunning = false;
@@ -12848,6 +12881,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(pagesMenu),PersonalLabel(L"Pages",L"Разделы"));
     AppendMenuW(menu,MF_STRING,5008,PersonalLabel(L"Quick tools",L"Быстрые действия"));
     AppendMenuW(menu,MF_STRING,5009,PersonalLabel(L"Modes",L"Режимы"));
+    AppendMenuW(menu,MF_STRING,5010,PersonalLabel(L"Gaming controls",L"Игровые настройки"));
     AppendMenuW(menu, MF_STRING, 40, g_manuallyHidden.load() ? L"Show Island" : L"Hide Island");
     AppendMenuW(menu, MF_STRING, 1, L"Dismiss");
     AppendMenuW(menu, MF_STRING | (GetSettingsCopy().songRecognition ? 0 : (MF_GRAYED | MF_DISABLED)), 44,
@@ -12885,7 +12919,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(trayMenu), Loc(L"File Tray"));
     }
     AppendMenuW(menu, MF_STRING, 2, L"Pin expanded");
-    AppendMenuW(menu, MF_STRING, 3, g_gameOverlayPinned.load() ? L"Hide game overlay" : L"Show game overlay");
+    AppendMenuW(menu, MF_STRING, 3, (GetSettingsCopy().gameOverlay || g_gameOverlayPinned.load()) ? L"Hide game overlay" : L"Show game overlay");
     {
         // g_settings already reflects any right-click override, so it is the
         // source of truth for which style is active.
@@ -13012,6 +13046,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     if (cmd>=5000 && cmd<5008) { PersonalOpenPage(static_cast<int>(cmd-5000),personalMedia,personalSettings); return; }
     if (cmd==5008) { PersonalToolsMenu(hwnd); return; }
     if (cmd==5009) { PersonalToolsMenu(hwnd,5); return; }
+    if (cmd==5010) { PersonalToolsMenu(hwnd,6); return; }
     if (cmd >= kMediaSourceMenuIdBase) {
         ApplyMediaSourceMenuCommand(cmd, mediaSourceItems);
         return;
@@ -13037,9 +13072,11 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
             break;
         }
         case 3: {
-            const bool nextVal = !g_gameOverlayPinned.load();
-            g_gameOverlayPinned.store(nextVal);
-            Wh_SetIntValue(L"GameOverlayPinned", nextVal ? 1 : 0);
+            const bool nextVal = !(GetSettingsCopy().gameOverlay || g_gameOverlayPinned.load());
+            g_gameOverlayPinned.store(false);
+            Wh_SetIntValue(L"GameOverlayPinned", 0);
+            Wh_SetIntValue(L"PersonalGameOverlayOverride", nextVal ? 1 : 0);
+            LoadSettings();
             break;
         }
         case 4:
@@ -13184,6 +13221,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
             // right-clicked), so in practice this toggles hidden -> the
             // hotkey is the only way back. That's intentional; see readme.
             const bool nowHidden = !g_manuallyHidden.load();
+            if(nowHidden && !PersonalConfirmHide(hwnd)) break;
             if(!nowHidden) g_personalGame=false;
             g_manuallyHidden = nowHidden;
             Wh_SetIntValue(L"ManuallyHidden", nowHidden ? 1 : 0);
@@ -14100,6 +14138,8 @@ class Renderer {
 
     void EnsureBrushes(const Settings& settings, const SharedState& state, double now) {
         D2D1_COLOR_F targetAccent = settings.customAccent;
+        if(settings.themePreset==ThemePreset::Obsidian && settings.accentMode==AccentMode::Auto && !state.media.art)
+            targetAccent=D2D1::ColorF(0xFF9F43);
         if (settings.accentMode == AccentMode::System) {
             targetAccent = GetSystemAccentColor();
         } else if (settings.accentMode == AccentMode::Auto && state.media.art) {
@@ -15984,10 +16024,10 @@ class Renderer {
     // album-art accent.
     D2D1_COLOR_F LoadStateColor(float fraction) const {
         if (fraction >= 0.90f) {
-            return D2D1::ColorF(1.0f, 0.35f, 0.32f, 1.0f);
+            return D2D1::ColorF(0xFF6268);
         }
         if (fraction >= 0.75f) {
-            return D2D1::ColorF(1.0f, 0.69f, 0.13f, 1.0f);
+            return D2D1::ColorF(0xFF9F43);
         }
         return material_.accent;
     }
@@ -16069,7 +16109,8 @@ class Renderer {
             DrawCard(card, 10.0f * scale);
 
             const bool hasBar = m.fraction >= 0.0f;
-            const D2D1_COLOR_F tint = hasBar ? LoadStateColor(m.fraction) : material_.accent;
+            const D2D1_COLOR_F normalTints[]={D2D1::ColorF(0xFF9F43),D2D1::ColorF(0x46D993),D2D1::ColorF(0xB49AF5),D2D1::ColorF(0x64B5F6),D2D1::ColorF(0x64B5F6),D2D1::ColorF(0x64B5F6)};
+            const D2D1_COLOR_F tint = settings.themePreset==ThemePreset::Obsidian && (!hasBar || m.fraction<0.75f) ? normalTints[i] : (hasBar ? LoadStateColor(m.fraction) : material_.accent);
 
             if (ID2D1SolidColorBrush* glyphBrush = AcquireBrush(WithAlpha(tint, 0.85f * settingsOpacity_))) {
                 DrawMetricGlyph(D2D1::Point2F(card.left + 16.0f * scale, card.top + 15.0f * scale),
@@ -16963,8 +17004,10 @@ class Renderer {
             tile(left+w+8,top+38,w,PersonalLabel(L"Clipboard",L"Буфер обмена"),settings.personalClipboard?std::to_wstring(g_personalClipboard.size()):PersonalLabel(L"Enable",L"Разрешить"));
             tile(left,top+94,w,PersonalLabel(L"Focus timer",L"Таймер"),state.timer.active?PersonalLabel(L"Running / paused",L"Активен"):PersonalLabel(L"Start",L"Запустить"));
             tile(left+w+8,top+94,w,PersonalLabel(L"Applications",L"Приложения"),PersonalLabel(L"Quick launch",L"Быстрый запуск"));
-            DrawCard(D2D1::RectF(left,top+148,right-20,top+174),8);
-            line(PersonalLabel(L"Modes / sensor setup",L"Режимы / датчики"),left+8,top+150,right-left-38,true);
+            DrawCard(D2D1::RectF(left,top+148,left+w,top+174),8,g_personalQuiet.load());
+            line(PersonalLabel(L"Modes",L"Режимы"),left+8,top+150,w-16,true);
+            DrawCard(D2D1::RectF(left+w+8,top+148,right,top+174),8,settings.gameOverlay || g_gameOverlayPinned.load());
+            line(PersonalLabel(L"Gaming",L"Игры"),left+w+16,top+150,w-16,true);
         }
         textBrush_->SetOpacity(0.96f);
     }
@@ -22944,7 +22987,7 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
         activities.push_back(IslandKind::SongId);
     }
 
-    if (!g_personalQuiet.load() && state.clipboard.active && now < state.clipboard.expiresAt) {
+    if (!PersonalNotificationsMuted(settings) && state.clipboard.active && now < state.clipboard.expiresAt) {
         activities.push_back(IslandKind::Clipboard);
     }
     // settings.capsLock is checked here, like every other module above and below.
@@ -22970,7 +23013,7 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
     if (settings.brightness && state.brightness.active && now < state.brightness.expiresAt) {
         activities.push_back(IslandKind::Brightness);
     }
-    if (!g_personalQuiet.load() && state.notification.active && now < state.notification.expiresAt) {
+    if (!PersonalNotificationsMuted(settings) && state.notification.active && now < state.notification.expiresAt) {
         activities.push_back(IslandKind::Notification);
     }
     if (settings.battery && state.battery.active && now < state.battery.expiresAt) {
@@ -24203,12 +24246,26 @@ void PersonalToolsMenu(HWND hwnd, int section) {
     }
     if(section==0 || section==5) {
         if(section==0) AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-        AppendMenuW(m,MF_STRING|(g_personalQuiet.load()?MF_CHECKED:0),30,PersonalLabel(L"Quiet island",L"Не беспокоить (островок)"));
+        AppendMenuW(m,MF_STRING|(g_personalQuiet.load()?MF_CHECKED:0),30,PersonalLabel(L"Mute island notifications",L"Не беспокоить (островок)"));
+        AppendMenuW(m,MF_STRING,36,PersonalLabel(L"Windows notification settings",L"Не беспокоить Windows (настройки)"));
         AppendMenuW(m,MF_STRING|(g_personalGame.load()?MF_CHECKED:0),31,PersonalLabel(L"Game mode (hide island)",L"Игровой режим (скрыть островок)"));
         AppendMenuW(m,MF_STRING|(g_personalPass.load()?MF_CHECKED:0),32,PersonalLabel(L"Pass clicks (Alt to interact)",L"Пропускать клики (Alt для управления)"));
         AppendMenuW(m,MF_STRING|(g_pinnedExpanded.load()?MF_CHECKED:0),33,PersonalLabel(L"Pin expanded",L"Закрепить раскрытым"));
         AppendMenuW(m,MF_STRING|(settings.autoHideFullscreen?MF_CHECKED:0),34,PersonalLabel(L"Auto-hide fullscreen",L"Скрывать в полноэкранном режиме"));
         AppendMenuW(m,MF_STRING|(settings.personalTemperature?MF_CHECKED:0),35,PersonalLabel(L"GPU temperature",L"Температура GPU"));
+    }
+    if(section==6) {
+        AppendMenuW(m,MF_STRING|((settings.gameOverlay || g_gameOverlayPinned.load())?MF_CHECKED:0),50,PersonalLabel(L"Show gaming metrics",L"Игровой оверлей"));
+        AppendMenuW(m,MF_STRING|(settings.gameOverlayShowFps?MF_CHECKED:0),51,L"FPS");
+        AppendMenuW(m,MF_STRING|(settings.gameOverlayShowCpu?MF_CHECKED:0),52,L"CPU");
+        AppendMenuW(m,MF_STRING|(settings.gameOverlayShowGpu?MF_CHECKED:0),53,L"GPU");
+        AppendMenuW(m,MF_STRING|(settings.gameOverlayShowRam?MF_CHECKED:0),54,L"RAM");
+        AppendMenuW(m,MF_STRING|(settings.gameOverlayShowDisk?MF_CHECKED:0),55,L"DISK");
+        AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+        AppendMenuW(m,MF_STRING|(settings.gameOverlayCompact?MF_CHECKED:0),56,PersonalLabel(L"Compact overlay",L"Компактный оверлей"));
+        AppendMenuW(m,MF_STRING|(settings.autoHideFullscreen?MF_CHECKED:0),57,PersonalLabel(L"Hide in fullscreen",L"Скрывать в полноэкранном режиме"));
+        AppendMenuW(m,MF_STRING|(g_personalQuiet.load()?MF_CHECKED:0),30,PersonalLabel(L"Mute island notifications",L"Не беспокоить (островок)"));
+        AppendMenuW(m,MF_STRING,31,PersonalLabel(L"Hide island (restore by hotkey)",L"Скрыть островок (возврат клавишами)"));
     }
     POINT pt{}; GetCursorPos(&pt); SetForegroundWindow(hwnd);
     const UINT cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,hwnd,nullptr);
@@ -24251,11 +24308,34 @@ void PersonalToolsMenu(HWND hwnd, int section) {
     else if(cmd==25) { for(size_t i=0;i<g_personalLaunchPaths.size();++i) { Wh_SetStringValue((L"PersonalLaunchPath"+std::to_wstring(i)).c_str(),L""); g_personalLaunchPaths[i].clear(); } }
     else if(cmd>=220 && cmd<228) { size_t i=cmd-220; Wh_SetStringValue((L"PersonalLaunchPath"+std::to_wstring(i)).c_str(),L""); g_personalLaunchPaths[i].clear(); }
     else if(cmd>=200 && cmd<208 && !g_personalLaunchPaths[cmd-200].empty()) ShellExecuteW(nullptr,L"open",g_personalLaunchPaths[cmd-200].c_str(),nullptr,nullptr,SW_SHOWNORMAL);
-    else if(cmd==30) g_personalQuiet=!g_personalQuiet.load();
+    else if(cmd==30) {
+        const bool quiet=!g_personalQuiet.load();
+        g_personalQuiet=quiet;
+        Wh_SetIntValue(L"PersonalQuiet",quiet?1:0);
+        if(quiet) {
+            std::lock_guard lock(g_stateMutex);
+            g_state.notification=NotificationSnapshot{};
+            g_state.clipboard.active=false;
+            g_state.clipboard.expiresAt=0;
+        }
+        TriggerNudge();
+    }
+    else if(cmd==36) ShellExecuteW(nullptr,L"open",L"ms-settings:notifications",nullptr,nullptr,SW_SHOWNORMAL);
+    else if(cmd>=50 && cmd<=57) {
+        if(cmd==50) { Wh_SetIntValue(L"PersonalGameOverlayOverride",(settings.gameOverlay || g_gameOverlayPinned.load())?0:1); Wh_SetIntValue(L"GameOverlayPinned",0); }
+        else if(cmd==51) Wh_SetIntValue(L"PersonalGameFps",settings.gameOverlayShowFps?0:1);
+        else if(cmd==52) Wh_SetIntValue(L"PersonalGameCpu",settings.gameOverlayShowCpu?0:1);
+        else if(cmd==53) Wh_SetIntValue(L"PersonalGameGpu",settings.gameOverlayShowGpu?0:1);
+        else if(cmd==54) Wh_SetIntValue(L"PersonalGameRam",settings.gameOverlayShowRam?0:1);
+        else if(cmd==55) Wh_SetIntValue(L"PersonalGameDisk",settings.gameOverlayShowDisk?0:1);
+        else if(cmd==56) Wh_SetIntValue(L"PersonalGameCompact",settings.gameOverlayCompact?0:1);
+        else if(cmd==57) Wh_SetIntValue(L"PersonalFullscreenOverride",settings.autoHideFullscreen?0:1);
+        LoadSettings();
+    }
     else if(cmd==31) {
-        if(!g_personalGame.load() && !g_personalToolsRegistered && !g_hotkeyRegistered) {
-            MessageBoxW(hwnd,PersonalLabel(L"Enable a show/hide or quick tools hotkey before hiding the island.",L"Сначала включи горячую клавишу показа островка или быстрых инструментов."),L"Dynamic Island",MB_OK|MB_ICONINFORMATION);
-        } else { g_personalGame=!g_personalGame.load(); g_manuallyHidden=g_personalGame.load(); }
+        if(g_personalGame.load()) { g_personalGame=false; g_manuallyHidden=false; }
+        else if(PersonalConfirmHide(hwnd)) { g_personalGame=true; g_manuallyHidden=true; }
+        PostMessageW(hwnd,WM_APP_NEW_EVENT,0,0);
     }
     else if(cmd==32) g_personalPass=!g_personalPass.load();
     else if(cmd==33) { const bool pin=!g_pinnedExpanded.load(); g_pinnedExpanded=pin; Wh_SetIntValue(L"PersonalExplicitPin",pin?1:0); }
@@ -24954,7 +25034,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                     if(currentTab==PersonalTabStart(GetSettingsCopy())+2) {
                         const bool right=cp.x>cp.width*0.5f;
-                        const int section=cp.y>=38 && cp.y<=86?(right?3:2):cp.y>=94 && cp.y<=142?(right?4:1):cp.y>=148?5:0;
+                        const int section=cp.y>=38 && cp.y<=86?(right?3:2):cp.y>=94 && cp.y<=142?(right?4:1):cp.y>=148?(right?6:5):0;
                         PersonalToolsMenu(hwnd,section); return 0;
                     }
                     const int home=total-1;
@@ -25232,7 +25312,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             if (wParam == ID_HIDE_SHOW_HOTKEY) {
-                if(g_personalGame.exchange(false)) { g_manuallyHidden=false; g_autoHiddenParked=false; g_fullscreenOverrideVisible=true; g_hotkeyUnhideUntil.store(NowSeconds()+6.0); g_layoutDirty=true; return 0; }
+                if(g_personalGame.exchange(false)) { g_manuallyHidden=false; Wh_SetIntValue(L"ManuallyHidden",0); g_autoHiddenParked=false; g_fullscreenOverrideVisible=true; g_hotkeyUnhideUntil.store(NowSeconds()+6.0); g_layoutDirty=true; ShowWindow(hwnd,SW_SHOWNOACTIVATE); PostMessageW(hwnd,WM_APP_NEW_EVENT,0,0); return 0; }
                 if (g_isFullscreen.load(std::memory_order_relaxed)) {
                     g_fullscreenOverrideVisible = !g_fullscreenOverrideVisible.load();
                     g_autoHiddenParked = false;
@@ -25338,6 +25418,7 @@ DWORD WINAPI RenderThreadProc(void*) {
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
     ApplyHideShowHotkey();
+    g_personalQuiet=Wh_GetIntValue(L"PersonalQuiet",0)!=0;
 
     if (GetSettingsCopy().autoHideIdleSeconds == 0) {
         g_manuallyHidden = false;

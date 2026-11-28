@@ -2,7 +2,14 @@
 
 An unofficial personal edition of [Dynamic Island for Windows](https://github.com/devcode90/Dynamic-Island-for-Windows) by Himanshu and upstream contributors. Native Direct2D desktop overlay for Windhawk.
 
-**Development preview — 2.1.0 Beta 2.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+**Development preview — 2.1.0 Beta 3.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+
+## Beta 3 controls
+
+- **Quick tools → Gaming** or right-click → Gaming controls: toggle the existing metrics overlay, FPS, CPU, GPU, RAM, disk, compact mode and fullscreen hiding. Exclusive fullscreen overlays are not guaranteed. The metrics strip is shown during idle activity; active media retains priority.
+- **Modes → Mute island notifications** persists across restarts and suppresses notification and clipboard popups in the island. It does not mute Windows or Telegram's own notifications; open Windows notification settings from the same menu.
+- Hiding from the menu confirms the actual registered restore hotkey. Enable that shortcut first.
+- Obsidian uses graphite/black surfaces, warm orange accents, muted red warnings and distinct monitoring colors. Other themes and album-art accent mode remain available.
 
 ## Personal edition additions
 
