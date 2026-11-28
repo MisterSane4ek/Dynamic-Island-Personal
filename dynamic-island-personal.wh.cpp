@@ -2,7 +2,7 @@
 // @id              dynamic-island-personal
 // @name            Dynamic Island for Windows (Personal)
 // @description     Personal edition: dashboard, media, network, forecast, disks, quick tools, and existing Dynamic Island activities.
-// @version         2.1.0-beta.4
+// @version         2.1.0-beta.5
 // @author          Himanshu
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
@@ -49,7 +49,7 @@ The Dynamic Island intelligently expands to display context-aware dashboards. Yo
 | **Calendar** | A monthly grid that always fits its rows, with today marked in the accent colour. | ![Calendar](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/calendar.png) |
 | **Weather** | Real-time weather stats powered by wttr.in, including wind speed, humidity, and "feels like" temperature. | ![Weather](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/weather-v2.png) |
 | **Hardware Monitor** | CPU, RAM, GPU, disk and live network throughput, with load bars that turn amber past 75% and red past 90%. | ![Hardware Monitor](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/hardware-monitor.png) |
-| **Game Overlay** | Real-time FPS, CPU, GPU, RAM and disk, sized to whichever metrics you enable. | ![Gamebar](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/gamebar-v2.png) |
+| **Game Overlay** | Island render FPS (not game FPS), CPU, GPU, RAM and disk, sized to whichever metrics you enable. | ![Gamebar](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/gamebar-v2.png) |
 | **Idle View** | A minimal dashboard with your battery status, digital clock, and sleek pagination dots. | ![Idle](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/idle-v2.png) |
 | **Camera Privacy** | Shows a green dot when an app is actively using your webcam. | ![Camera](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/camera-detected-v2.png) |
 | **Mic Privacy** | Shows an orange dot when an app is actively using your microphone. | ![Mic](https://raw.githubusercontent.com/devcode90/Dynamic-Island-for-Windows/793cf954d51aa9748c39d544187fab6e25ecd0fb/previews/mic-detected-v2.png) |
@@ -549,7 +549,7 @@ We love community contributions! To ensure high-quality updates, please follow t
     $name: Ignore media from these apps
     $description: 'Comma-separated app or site names that should not put the island into media mode (and never auto-expand on track change). Matched loosely against the media source, AUMID and title — .exe suffixes are optional. Examples: firefox, chrome.exe, youtube, tiktok.'
   - GameOverlayShowFps: true
-    $name: Game overlay - show FPS
+    $name: Game overlay - show UI FPS
     $description: Include the frame rate in the game overlay strip.
   - GameOverlayShowCpu: true
     $name: Game overlay - show CPU
@@ -1006,8 +1006,8 @@ namespace GameOverlayLayout {
     // 9-10px used by every other card instead of the old 16, which on a 44px-tall
     // card was very nearly a stadium.
     constexpr Metrics For(bool compact) {
-        return compact ? Metrics{10.0f,  9.0f, 62.0f, 6.0f, 74.0f, 7.0f,  9.0f, 56.0f}
-                       : Metrics{12.0f, 11.0f, 74.0f, 7.0f, 88.0f, 8.0f, 10.0f, 68.0f};
+        return compact ? Metrics{10.0f,  9.0f, 76.0f, 6.0f, 92.0f, 7.0f,  9.0f, 64.0f}
+                       : Metrics{12.0f, 11.0f, 84.0f, 7.0f, 98.0f, 8.0f, 10.0f, 72.0f};
     }
 
     constexpr float kMinWidth = 140.0f;
@@ -1022,6 +1022,7 @@ namespace GameOverlayLayout {
             w += static_cast<float>(metricCount) * m.cardW +
                  static_cast<float>(metricCount - 1) * m.gap;
         }
+        w += 28.0f; // space for the close button
         return w < kMinWidth ? kMinWidth : w;
     }
 }
@@ -2001,6 +2002,7 @@ bool PersonalNotificationsMuted(const Settings& settings) {
 void* g_wnfDndSubscription = nullptr;
 
 std::atomic<bool> g_gameOverlayPinned{false};
+std::atomic<bool> g_personalGameStripVisible{false};
 std::atomic<bool> g_pinnedExpanded{false};
 std::atomic<int> g_pillOpacityOverride{-1};
 
@@ -7334,14 +7336,14 @@ bool PersonalWeatherFallback(const std::wstring& city, bool fahrenheit, WeatherS
     }
     if(name.empty()) return false;
     const std::wstring geoPath=L"/v1/search?count=1&name="+PercentEncodeUtf8(name)+(country.empty()?L"":L"&countryCode="+country);
-    auto geo = HttpGetEx(L"geocoding-api.open-meteo.com",geoPath.c_str(), true, L"DynamicIsland/2.1.0-beta.4", true);
+    auto geo = HttpGetEx(L"geocoding-api.open-meteo.com",geoPath.c_str(), true, L"DynamicIsland/2.1.0-beta.5", true);
     double lat, lon;
     if (!geo.ok || geo.status != 200 || !PersonalWeatherNumber(geo.body, "latitude", lat) || !PersonalWeatherNumber(geo.body, "longitude", lon)) return false;
     if(lat < -90 || lat > 90 || lon < -180 || lon > 180) return false;
     std::wstring path = L"/v1/forecast?latitude=" + std::to_wstring(lat) + L"&longitude=" + std::to_wstring(lon) +
         L"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m&daily=temperature_2m_min,temperature_2m_max,weather_code,precipitation_probability_max&timezone=auto&forecast_days=3";
     if (fahrenheit) path += L"&temperature_unit=fahrenheit&wind_speed_unit=mph";
-    auto res = HttpGetEx(L"api.open-meteo.com", path.c_str(), true, L"DynamicIsland/2.1.0-beta.4", true);
+    auto res = HttpGetEx(L"api.open-meteo.com", path.c_str(), true, L"DynamicIsland/2.1.0-beta.5", true);
     if (!res.ok || res.status != 200) return false;
     double offset=0;
     if(PersonalWeatherNumber(res.body,"utc_offset_seconds",offset) && offset>=-43200 && offset<=50400) {
@@ -7420,7 +7422,7 @@ DWORD WINAPI WeatherThreadProc(void*) {
         std::string wRes;
         if(!weatherCommitted && cityOverride.empty() && WaitForSingleObject(g_stopEvent,0)==WAIT_TIMEOUT) {
             Wh_Log(L"Weather: Requesting weather from wttr.in/host: wttr.in, path: %s", url.c_str());
-            auto weatherResponse=HttpGetEx(L"wttr.in",url.c_str(),true,L"DynamicIsland/2.1.0-beta.4",true);
+            auto weatherResponse=HttpGetEx(L"wttr.in",url.c_str(),true,L"DynamicIsland/2.1.0-beta.5",true);
             if(weatherResponse.ok && weatherResponse.status==200) wRes=std::move(weatherResponse.body);
         }
 
@@ -12856,12 +12858,50 @@ void ApplyMediaSourceMenuCommand(UINT cmd, const std::vector<MediaSourceMenuItem
     }
 }
 
+// Native popup menus run a nested message loop on the render thread.
+// A timer on that same thread also runs while the outer render loop is blocked.
+static bool g_personalPopupActive = false;
+static ULONGLONG g_personalPopupStarted = 0;
+static void CALLBACK PersonalPopupWatchdog(HWND hwnd, UINT, UINT_PTR, DWORD) {
+    if (!g_personalPopupActive) return;
+    if (!g_running.load() || !g_hwnd || !IsWindowVisible(g_hwnd) ||
+        (GetAsyncKeyState(VK_ESCAPE) & 0x8000) ||
+        GetTickCount64() - g_personalPopupStarted >= 90000) EndMenu();
+}
+static UINT PersonalTrackPopupMenu(HMENU menu, UINT flags, int x, int y,
+                                   int reserved, HWND hwnd, const RECT* exclude) {
+    if (!menu || !IsWindow(hwnd) || !g_running.load() || g_personalPopupActive) return 0;
+    HWND previous = GetForegroundWindow();
+    const LONG_PTR oldStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, oldStyle & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT));
+    SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() != hwnd) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, oldStyle);
+        return 0;
+    }
+    g_personalPopupActive = true;
+    g_personalPopupStarted = GetTickCount64();
+    const UINT_PTR timer = SetTimer(nullptr, 0, 100, PersonalPopupWatchdog);
+    UINT cmd = 0;
+    if (timer) {
+        cmd = TrackPopupMenu(menu, flags | TPM_NONOTIFY, x, y, reserved, hwnd, exclude);
+        KillTimer(nullptr, timer);
+    }
+    g_personalPopupActive = false;
+    if (IsWindow(hwnd)) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, oldStyle);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        if (GetForegroundWindow() == hwnd && previous && previous != hwnd && IsWindow(previous)) SetForegroundWindow(previous);
+    }
+    g_layoutDirty = true;
+    return g_running.load() ? cmd : 0;
+}
+
 void ShowMediaSourcePopup(HWND hwnd, POINT screenPoint) {
     HMENU menu = CreatePopupMenu();
     const std::vector<MediaSourceMenuItem> items = AppendMediaSourceItems(menu);
-    SetForegroundWindow(hwnd);
     DwmBackdrop::EnsureBehind(hwnd);
-    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+    const UINT cmd = PersonalTrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                     screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
     PostMessageW(hwnd, WM_NULL, 0, 0);
@@ -12881,6 +12921,52 @@ void PersonalOpenPage(int page, bool mediaActive, const Settings& settings) {
     g_personalPageUntil=NowSeconds()+0.8;
     g_layoutDirty=true;
 }
+// Exit the performance strip without opening a native popup.
+void PersonalExitGameOverlay(HWND hwnd, bool expandGamingPage) {
+    Wh_SetIntValue(L"PersonalGameOverlayOverride", 0);
+    Wh_SetIntValue(L"GameOverlayPinned", 0);
+    g_gameOverlayPinned.store(false);
+    g_personalGameStripVisible.store(false);
+    {
+        std::lock_guard lock(g_settingsMutex);
+        g_settings.gameOverlay = false;
+    }
+    if (expandGamingPage) {
+        PersonalSelectPage(11);
+        g_clickExpanded = true;
+        g_personalPageUntil = NowSeconds() + 0.8;
+    }
+    g_layoutDirty = true;
+    if (hwnd) PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+}
+// Render-thread-only escape latch: do not reopen until the pointer leaves.
+static bool g_personalSuppressHover = false;
+static void PersonalDismissSurface(HWND hwnd, bool gameStrip) {
+    if (g_personalPopupActive) { EndMenu(); return; }
+    if (g_lookupUi.open) CloseLookupPanel(hwnd);
+    if (g_islandDragging) { g_islandDragging = false; SavePersonalPosition(); }
+    g_scrubbing = false;
+    g_pressedMediaButton = -1;
+    g_pressedSourceSlot = -1;
+    g_trayDragOver = false;
+    if (GetCapture() == hwnd) ReleaseCapture();
+    if (gameStrip) PersonalExitGameOverlay(hwnd, false);
+    g_pinnedExpanded = false;
+    Wh_SetIntValue(L"PersonalExplicitPin", 0);
+    g_clickExpanded = false;
+    g_personalPageUntil = 0;
+    g_personalSuppressHover = true;
+    DismissTransientState();
+    {
+        std::lock_guard lock(g_stateMutex);
+        if (g_state.songId.active) {
+            g_state.songId.active = false;
+            ++g_songIdSeq;
+            g_songIdCancel = true;
+        }
+    }
+    g_layoutDirty = true;
+}
 void AppendPersonalPages(HMENU menu,bool mediaActive,const Settings& settings) {
     const int pages[]={3,0,7,2,6,10,12,5,11,8,4};
     const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы")};
@@ -12895,8 +12981,8 @@ void AppendPersonalPages(HMENU menu,bool mediaActive,const Settings& settings) {
 void PersonalPagesMenu(HWND hwnd,bool mediaActive) {
     auto settings=GetSettingsCopy(); HMENU menu=CreatePopupMenu(); if(!menu) return;
     AppendPersonalPages(menu,mediaActive,settings);
-    POINT pt{}; GetCursorPos(&pt); SetForegroundWindow(hwnd);
-    const UINT cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+    POINT pt{}; GetCursorPos(&pt);
+    const UINT cmd=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
     if(cmd>=5100 && cmd<=5112) PersonalOpenPage(static_cast<int>(cmd-5100),mediaActive,settings);
 }
@@ -12940,10 +13026,10 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     AppendMenuW(menu,MF_STRING,5009,PersonalLabel(L"Modes",L"Режимы"));
     AppendMenuW(menu,MF_STRING,5010,PersonalLabel(L"Gaming controls",L"Игровые настройки"));
     if(personalSettings.weather) AppendMenuW(menu,MF_STRING,5011,PersonalLabel(L"Weather location",L"Город и время"));
-    AppendMenuW(menu, MF_STRING, 40, g_manuallyHidden.load() ? L"Show Island" : L"Hide Island");
-    AppendMenuW(menu, MF_STRING, 1, L"Dismiss");
+    AppendMenuW(menu, MF_STRING, 40, g_manuallyHidden.load() ? PersonalLabel(L"Show Island",L"Показать островок") : PersonalLabel(L"Hide Island",L"Скрыть островок"));
+    AppendMenuW(menu, MF_STRING, 1, PersonalLabel(L"Dismiss",L"Убрать уведомление"));
     AppendMenuW(menu, MF_STRING | (GetSettingsCopy().songRecognition ? 0 : (MF_GRAYED | MF_DISABLED)), 44,
-                L"Identify song");
+                PersonalLabel(L"Identify song",L"Распознать песню"));
 
     HMENU timerMenu = CreatePopupMenu();
     AppendMenuW(timerMenu, MF_STRING, 30, L"Start 25 min Focus");
@@ -12953,7 +13039,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         AppendMenuW(timerMenu, MF_STRING, 33, timerRunning ? L"Pause Timer" : L"Resume Timer");
         AppendMenuW(timerMenu, MF_STRING, 34, L"Stop Timer");
     }
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(timerMenu), L"Focus Timer");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(timerMenu), PersonalLabel(L"Focus Timer",L"Таймер"));
 
     std::vector<MediaSourceMenuItem> mediaSourceItems;
     {
@@ -12976,8 +13062,8 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
                     clearLabel.c_str());
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(trayMenu), Loc(L"File Tray"));
     }
-    AppendMenuW(menu, MF_STRING, 2, L"Pin expanded");
-    AppendMenuW(menu, MF_STRING, 3, (GetSettingsCopy().gameOverlay || g_gameOverlayPinned.load()) ? L"Hide game overlay" : L"Show game overlay");
+    AppendMenuW(menu, MF_STRING, 2, PersonalLabel(L"Pin expanded",L"Закрепить раскрытым"));
+    AppendMenuW(menu, MF_STRING, 3, (GetSettingsCopy().gameOverlay || g_gameOverlayPinned.load()) ? PersonalLabel(L"Hide game overlay",L"Скрыть игровой оверлей") : PersonalLabel(L"Show game overlay",L"Показать игровой оверлей"));
     {
         // g_settings already reflects any right-click override, so it is the
         // source of truth for which style is active.
@@ -12997,21 +13083,21 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         AppendMenuW(shapeMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(shapeMenu, MF_STRING | (GetSettingsCopy().stripMode ? MF_CHECKED : 0),
                     kShapeMenuIdBase + 3, L"Strip mode");
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(shapeMenu), L"Shape style");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(shapeMenu), PersonalLabel(L"Shape style",L"Форма"));
     }
     const int activeExpandOnHover = Wh_GetIntValue(L"ExpandOnHoverOverride", -1) >= 0
                           ? Wh_GetIntValue(L"ExpandOnHoverOverride", 0)
                           : (Wh_GetIntSetting(L"Behavior.ExpandOnHover") != 0);
-    AppendMenuW(menu, MF_STRING, 11, activeExpandOnHover ? L"Expand on Click" : L"Expand on Hover");
+    AppendMenuW(menu, MF_STRING, 11, activeExpandOnHover ? PersonalLabel(L"Expand on Click",L"Раскрывать по клику") : PersonalLabel(L"Expand on Hover",L"Раскрывать при наведении"));
     AppendMenuW(menu, MF_STRING | (Wh_GetIntValue(L"CollapsedLyrics", 0) ? MF_CHECKED : 0), 13,
-                L"Show lyrics on collapsed island");
+                PersonalLabel(L"Show lyrics on collapsed island",L"Текст песни в компактном режиме"));
     AppendMenuW(menu,
                 MF_STRING | (Wh_GetIntValue(L"LyricsPinnedFirst", 0) ? MF_CHECKED : 0) |
                     (GetSettingsCopy().lyrics ? 0 : (MF_GRAYED | MF_DISABLED)),
-                14, L"Pin lyrics as first tab");
+                14, PersonalLabel(L"Pin lyrics as first tab",L"Текст песни первой вкладкой"));
     AppendMenuW(menu,
                 MF_STRING | (GetSettingsCopy().mediaTabLyrics ? MF_CHECKED : 0),
-                15, L"Show lyrics in media tab");
+                15, PersonalLabel(L"Show lyrics in media tab",L"Текст песни в плеере"));
     {
         bool cacheOn = false;
         {
@@ -13054,7 +13140,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
             AppendMenuW(lyricsSyncMenu, MF_STRING, kLyricsSyncMenuIdBase + 6, L"Later -250 ms");
             AppendMenuW(lyricsSyncMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(lyricsSyncMenu, MF_STRING, kLyricsSyncMenuIdBase + 7, L"Reset this profile");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(lyricsSyncMenu), L"Lyrics sync");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(lyricsSyncMenu), PersonalLabel(L"Lyrics sync",L"Синхронизация текста"));
         }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -13066,7 +13152,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     AppendMenuW(opacityMenu, MF_STRING | (activeOpacity == 55 ? MF_CHECKED : 0), 7, L"55%");
     AppendMenuW(opacityMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(opacityMenu, MF_STRING | (activeOpacity < 0 ? MF_CHECKED : 0), 8, L"Theme default");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacityMenu), L"Transparency");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacityMenu), PersonalLabel(L"Transparency",L"Прозрачность"));
     // Color theme presets. Built from kThemePalettes and nested in a submenu:
     // nine palettes listed flat would dominate the root menu.
     const int activeTheme = Wh_GetIntValue(kThemeValueName, static_cast<int>(GetSettingsCopy().themePreset));
@@ -13078,19 +13164,21 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     AppendMenuW(themeMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(themeMenu, MF_STRING | (activeTheme >= kCustomThemeIndex ? MF_CHECKED : 0),
                 kThemeMenuIdBase + static_cast<UINT>(kCustomThemeIndex), L"Custom Colors");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themeMenu), L"Theme");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themeMenu), PersonalLabel(L"Theme",L"Тема"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 80, PersonalLabel(L"Reset dragged position",L"Сбросить положение"));
-    AppendMenuW(menu, MF_STRING, 9, L"Open Windhawk settings");
+    AppendMenuW(menu, MF_STRING, 9, PersonalLabel(L"Open Windhawk settings",L"Настройки Windhawk"));
+    AppendMenuW(menu, MF_STRING, 5999, PersonalLabel(L"Close menu (Esc)",L"Закрыть меню (Esc)"));
 
-    SetForegroundWindow(hwnd);
     DwmBackdrop::EnsureBehind(hwnd);
-    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+    const UINT cmd = PersonalTrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                    screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DwmBackdrop::EnsureBehind(hwnd);
     g_layoutDirty = true;
+
+    if (!cmd || cmd == 5999) return;
 
     // Theme ids are a contiguous range rather than individual cases, so adding a
     // palette to kThemePalettes needs no change here.
@@ -13118,10 +13206,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
             g_layoutDirty = true;
             break;
         case 1:
-            DismissTransientState();
-            g_pinnedExpanded=false; Wh_SetIntValue(L"PersonalExplicitPin",0); g_personalPageUntil=0;
-            g_clickExpanded = false;
-            g_layoutDirty = true;
+            PersonalDismissSurface(hwnd, g_personalGameStripVisible.load());
             TriggerNudge();
             break;
         case 2: {
@@ -13132,10 +13217,14 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         }
         case 3: {
             const bool nextVal = !(GetSettingsCopy().gameOverlay || g_gameOverlayPinned.load());
-            g_gameOverlayPinned.store(false);
-            Wh_SetIntValue(L"GameOverlayPinned", 0);
-            Wh_SetIntValue(L"PersonalGameOverlayOverride", nextVal ? 1 : 0);
-            LoadSettings();
+            if (!nextVal) PersonalExitGameOverlay(hwnd, false);
+            else {
+                g_gameOverlayPinned.store(false);
+                Wh_SetIntValue(L"GameOverlayPinned", 0);
+                Wh_SetIntValue(L"PersonalGameOverlayOverride", 1);
+                LoadSettings();
+                g_layoutDirty = true;
+            }
             break;
         }
         case 4:
@@ -17104,12 +17193,12 @@ class Renderer {
                 if(color) target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x+11,y+16.5f),3,3),color);
                 line(label,x+19,y+6,width-24,true);
             };
-            const wchar_t* labels[]={L"FPS",L"CPU",L"GPU",L"RAM",L"DISK",PersonalLabel(L"Compact",L"Компакт")};
+            const wchar_t* labels[]={L"UI FPS",L"CPU",L"GPU",L"RAM",L"DISK",PersonalLabel(L"Compact",L"Компакт")};
             const bool enabled[]={settings.gameOverlayShowFps,settings.gameOverlayShowCpu,settings.gameOverlayShowGpu,settings.gameOverlayShowRam,settings.gameOverlayShowDisk,settings.gameOverlayCompact};
             for(int i=0;i<6;++i) button(left+(i%3)*(cw+6),top+34+(i/3)*40,cw,labels[i],enabled[i]);
             button(left,top+114,w,PersonalLabel(L"Overlay",L"Оверлей"),overlay);
             button(left+w+8,top+114,w,PersonalLabel(L"Hide fullscreen",L"Скрыть в игре"),settings.autoHideFullscreen);
-            line(PersonalLabel(L"Right click: more controls",L"ПКМ: дополнительные настройки"),left,top+151,right-left);
+            line(PersonalLabel(L"Click the overlay to exit",L"Нажми на оверлей для выхода"),left,top+151,right-left);
         } else if(page==8) {
             line(PersonalLabel(L"Quick tools",L"Инструменты"),left,top+9,right-left,true);
             double elapsed=g_personalWatchElapsed+(g_personalWatchRunning?NowSeconds()-g_personalWatchStart:0);
@@ -17363,11 +17452,11 @@ class Renderer {
             const float textLeft = fpsCard.left + 28.0f * scale;
             const float textRight = fpsCard.right - 9.0f * scale;
 
-            if (GetSettingsCopy().showMetricText && smallTextFormat_) {
+            if (smallTextFormat_) {
                 smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                mutedBrush_->SetOpacity(0.58f);
-                target_->DrawTextW(L"FPS", 3, smallTextFormat_.Get(),
+                mutedBrush_->SetOpacity(0.85f);
+                target_->DrawTextW(L"UI FPS", 6, smallTextFormat_.Get(),
                                    D2D1::RectF(textLeft, fpsCard.top + 2.0f * scale,
                                                textRight, fpsCard.top + 16.0f * scale),
                                    mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -17376,7 +17465,7 @@ class Renderer {
 
             wchar_t fpsValue[16] = {};
             swprintf_s(fpsValue, L"%d", state.system.renderFps);
-            IDWriteTextFormat* fpsFmt = clockFormat_ ? clockFormat_.Get() : textFormat_.Get();
+            IDWriteTextFormat* fpsFmt = textFormat_.Get();
             if (fpsFmt) {
                 // clockFormat_ is centre-aligned by default; the strip reads as a
                 // left-aligned column, so override for this draw and restore.
@@ -17385,12 +17474,12 @@ class Renderer {
                 // Shares the label's left margin so the glyph sits in its own
                 // column and the text column has one straight edge, rather than
                 // the value hanging out to the left of the label above it.
-                const float top = GetSettingsCopy().showMetricText ? fpsCard.top + 16.0f * scale : cardTop;
+                const float top = fpsCard.top + 16.0f * scale;
                 target_->DrawTextW(fpsValue, static_cast<UINT32>(wcslen(fpsValue)), fpsFmt,
                                    D2D1::RectF(textLeft, top,
                                                textRight, cardBottom - 3.0f * scale),
                                    textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                fpsFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                fpsFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             }
 
             cursorX = fpsCard.right + m.fpsGap;
@@ -17418,7 +17507,7 @@ class Renderer {
             if (!card.enabled) {
                 continue;
             }
-            if (cursorX + m.cardW > rect.right - m.padX + 0.5f) {
+            if (cursorX + m.cardW > rect.right - m.padX - 28.0f + 0.5f) {
                 break;  // ran out of room
             }
             DrawGameMetricCard(D2D1::RectF(cursorX, cardTop, cursorX + m.cardW, cardBottom),
@@ -17426,6 +17515,12 @@ class Renderer {
             cursorX += m.cardW + m.gap;
         }
 
+        // The entire strip is clickable; the X makes the exit discoverable.
+        const float cx = rect.right - m.padX - 9.0f;
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+        textBrush_->SetOpacity(0.9f);
+        target_->DrawLine(D2D1::Point2F(cx-4,cy-4),D2D1::Point2F(cx+4,cy+4),textBrush_.Get(),1.6f);
+        target_->DrawLine(D2D1::Point2F(cx+4,cy-4),D2D1::Point2F(cx-4,cy+4),textBrush_.Get(),1.6f);
         textBrush_->SetOpacity(0.90f);
         mutedBrush_->SetOpacity(0.58f);
     }
@@ -17457,10 +17552,10 @@ class Renderer {
         const float textRight = rect.right - 8.0f * scale;
 
         // Label above value above bar, matching the hardware dashboard exactly.
-        if (GetSettingsCopy().showMetricText && smallTextFormat_) {
+        if (smallTextFormat_) {
             smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            mutedBrush_->SetOpacity(0.58f);
+            mutedBrush_->SetOpacity(0.85f);
             target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), smallTextFormat_.Get(),
                                D2D1::RectF(textLeft, rect.top + 2.0f * scale,
                                            textRight, rect.top + 16.0f * scale),
@@ -17481,8 +17576,7 @@ class Renderer {
             textBrush_->SetOpacity(0.95f);
             // Aligned with the label above it, so the glyph owns the left column
             // and label/value share one straight edge.
-            const float valueTop = GetSettingsCopy().showMetricText ? rect.top + 17.0f * scale
-                                                             : rect.top + 4.0f * scale;
+            const float valueTop = rect.top + 17.0f * scale;
             target_->DrawTextW(value, static_cast<UINT32>(wcslen(value)), textFormat_.Get(),
                                D2D1::RectF(textLeft, valueTop,
                                            textRight, rect.bottom - 8.0f * scale),
@@ -24338,8 +24432,8 @@ void PersonalWeatherMenu(HWND hwnd) {
     AppendMenuW(menu,MF_STRING|(g_personalCityClock.load()?MF_CHECKED:0),5,PersonalLabel(L"Clock: weather city's time",L"Часы: время города погоды"));
     AppendMenuW(menu,MF_STRING,6,PersonalLabel(L"Windows time settings",L"Настройки времени Windows"));
     AppendMenuW(menu,MF_STRING,7,PersonalLabel(L"Use Windhawk city setting",L"Город из настроек Windhawk"));
-    POINT pt{}; GetCursorPos(&pt); SetForegroundWindow(hwnd);
-    const UINT cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+    POINT pt{}; GetCursorPos(&pt);
+    const UINT cmd=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
     if(cmd==1) {
         std::wstring city=settings.weatherCity;
@@ -24359,7 +24453,14 @@ void PersonalApplyGameCommand(HWND hwnd,UINT cmd) {
     const auto settings=GetSettingsCopy();
     if(cmd<50||cmd>57) return;
 
-        if(cmd==50) { Wh_SetIntValue(L"PersonalGameOverlayOverride",(settings.gameOverlay || g_gameOverlayPinned.load())?0:1); Wh_SetIntValue(L"GameOverlayPinned",0); }
+        if(cmd==50) {
+            if (settings.gameOverlay || g_gameOverlayPinned.load()) {
+                PersonalExitGameOverlay(hwnd, true);
+                return;
+            }
+            Wh_SetIntValue(L"PersonalGameOverlayOverride",1);
+            Wh_SetIntValue(L"GameOverlayPinned",0);
+        }
         else if(cmd==51) Wh_SetIntValue(L"PersonalGameFps",settings.gameOverlayShowFps?0:1);
         else if(cmd==52) Wh_SetIntValue(L"PersonalGameCpu",settings.gameOverlayShowCpu?0:1);
         else if(cmd==53) Wh_SetIntValue(L"PersonalGameGpu",settings.gameOverlayShowGpu?0:1);
@@ -24431,7 +24532,7 @@ void PersonalToolsMenu(HWND hwnd, int section) {
     }
     if(section==6) {
         AppendMenuW(m,MF_STRING|((settings.gameOverlay || g_gameOverlayPinned.load())?MF_CHECKED:0),50,PersonalLabel(L"Show gaming metrics",L"Игровой оверлей"));
-        AppendMenuW(m,MF_STRING|(settings.gameOverlayShowFps?MF_CHECKED:0),51,L"FPS");
+        AppendMenuW(m,MF_STRING|(settings.gameOverlayShowFps?MF_CHECKED:0),51,L"UI FPS");
         AppendMenuW(m,MF_STRING|(settings.gameOverlayShowCpu?MF_CHECKED:0),52,L"CPU");
         AppendMenuW(m,MF_STRING|(settings.gameOverlayShowGpu?MF_CHECKED:0),53,L"GPU");
         AppendMenuW(m,MF_STRING|(settings.gameOverlayShowRam?MF_CHECKED:0),54,L"RAM");
@@ -24442,8 +24543,8 @@ void PersonalToolsMenu(HWND hwnd, int section) {
         AppendMenuW(m,MF_STRING|(g_personalQuiet.load()?MF_CHECKED:0),30,PersonalLabel(L"Mute island notifications",L"Не беспокоить (островок)"));
         AppendMenuW(m,MF_STRING,31,PersonalLabel(L"Hide island (restore by hotkey)",L"Скрыть островок (возврат клавишами)"));
     }
-    POINT pt{}; GetCursorPos(&pt); SetForegroundWindow(hwnd);
-    const UINT cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,hwnd,nullptr);
+    POINT pt{}; GetCursorPos(&pt);
+    const UINT cmd=PersonalTrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(m); PostMessageW(hwnd,WM_NULL,0,0);
     if(cmd==1 || cmd==2 || cmd==7 || cmd==8) StartFocusTimer(cmd==1?5:cmd==2?25:cmd==7?15:50,false);
     else if(cmd==3) ToggleTimerPause(); else if(cmd==4) StopFocusTimer();
@@ -24736,6 +24837,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                PersonalDismissSurface(hwnd, g_personalGameStripVisible.load());
+                return 0;
+            }
             if (HandleLookupKeyDown(hwnd, wParam)) return 0;
             break;
 
@@ -24808,6 +24913,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_LBUTTONDOWN:
             {
+                g_personalSuppressHover = false;
                 if ((GetAsyncKeyState(VK_MENU) & 0x8000) && !g_lookupUi.open && !g_scrubbing.load()) {
                     GetCursorPos(&g_dragStart);
                     g_dragBaseX = g_dragX; g_dragBaseY = g_dragY;
@@ -24822,6 +24928,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 s_touchStart.x = xPos;
                 s_touchStart.y = yPos;
                 s_touchStartTime = GetTickCount64();
+                if (g_personalGameStripVisible.load()) {
+                    s_trayPressActive = false;
+                    return 0;
+                }
 
                 if (g_lookupUi.open) {
                     s_trayPressActive = false;
@@ -25035,6 +25145,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_CANCELMODE:
+            if (g_personalPopupActive) EndMenu();
             if (g_islandDragging) { g_islandDragging = false; SavePersonalPosition(); ReleaseCapture(); g_layoutDirty = true; }
             break;
 
@@ -25124,6 +25235,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
 
                 // Use the timer rectangle from the last successfully presented frame.
+                if (g_personalGameStripVisible.load()) {
+                    s_trayPressActive = false;
+                    PersonalExitGameOverlay(hwnd, true);
+                    return 0;
+                }
                 if (g_personalTimerHit.valid) {
                     const auto& r=g_personalTimerHit;
                     const float scale=std::max(0.1f,GetSettingsCopy().sizeScale);
@@ -25169,6 +25285,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     !kinds.empty() && kinds[0] == IslandKind::Idle &&
                     (GetSettingsCopy().gameOverlay || g_gameOverlayPinned.load());
 
+                if (gameMetricsPresent) {
+                    s_trayPressActive = false;
+                    PersonalExitGameOverlay(hwnd, true);
+                    return 0;
+                }
                 bool expanded = g_pinnedExpanded.load() || g_clickExpanded.load();
                 if (!gameMetricsPresent && !GetSettingsCopy().expandOnHover && !expanded) {
                     g_clickExpanded = true;
@@ -25209,8 +25330,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 HMENU m=CreatePopupMenu(); if(m) {
                                     AppendMenuW(m,MF_STRING,1,PersonalLabel(L"Network",L"Сеть"));
                                     AppendMenuW(m,MF_STRING,2,PersonalLabel(L"Disks",L"Диски"));
-                                    POINT pt{};GetCursorPos(&pt);SetForegroundWindow(hwnd);
-                                    UINT command=TrackPopupMenu(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+                                    POINT pt{};GetCursorPos(&pt);
+                                    UINT command=PersonalTrackPopupMenu(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
                                     DestroyMenu(m);PostMessageW(hwnd,WM_NULL,0,0);
                                     if(command==1||command==2) PersonalOpenPage(command==1?6:10,mediaPageContext,settings);
                                 } return 0;
@@ -25515,6 +25636,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             if (wParam == ID_HIDE_SHOW_HOTKEY) {
+                if (g_personalGameStripVisible.load() && !g_manuallyHidden.load()) {
+                    PersonalExitGameOverlay(hwnd, false);
+                    return 0;
+                }
                 if(g_personalGame.exchange(false)) { g_manuallyHidden=false; Wh_SetIntValue(L"ManuallyHidden",0); g_autoHiddenParked=false; g_fullscreenOverrideVisible=true; g_hotkeyUnhideUntil.store(NowSeconds()+6.0); g_layoutDirty=true; ShowWindow(hwnd,SW_SHOWNOACTIVATE); PostMessageW(hwnd,WM_APP_NEW_EVENT,0,0); return 0; }
                 if (g_isFullscreen.load(std::memory_order_relaxed)) {
                     g_fullscreenOverrideVisible = !g_fullscreenOverrideVisible.load();
@@ -25990,6 +26115,16 @@ DWORD WINAPI RenderThreadProc(void*) {
         }
         if (!hover && !g_islandDragging && GetCapture()==hwnd &&
             !(GetAsyncKeyState(VK_LBUTTON)&0x8000)) ReleaseCapture();
+        static bool previousEscapeDown = false;
+        const bool escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        const bool escapeSurface = (hover || GetForegroundWindow()==hwnd) &&
+                                   escapeDown && !previousEscapeDown;
+        previousEscapeDown = escapeDown;
+        if (escapeSurface) {
+            PersonalDismissSurface(hwnd, g_personalGameStripVisible.load());
+            continue; // take a fresh settings snapshot before drawing
+        }
+        if (!hover) g_personalSuppressHover = false;
         const bool pageGrace=now<g_personalPageUntil;
 
         bool needsRender = false;
@@ -26042,8 +26177,9 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         const bool browserPassThrough=hover && !pinned && !pageGrace && !g_clickExpanded.load() &&
             heightSpring.value < 85.0f*frameSettings.sizeScale && primary.kind==IslandKind::Idle &&
+            !(frameSettings.gameOverlay || g_gameOverlayPinned.load()) &&
             !g_islandDragging && !g_lookupUi.open && !g_trayDragOver.load() && PersonalBrowserTabs(cursor,frameSettings.personalBrowser);
-        bool isHoverExpanded = PersonalShouldExpand(browserPassThrough,pageGrace,hover,frameSettings.expandOnHover,g_clickExpanded.load());
+        bool isHoverExpanded = !g_personalSuppressHover && PersonalShouldExpand(browserPassThrough,pageGrace,hover,frameSettings.expandOnHover,g_clickExpanded.load());
         const bool gameMetricsPresent = primary.kind == IslandKind::Idle &&
             (frameSettings.gameOverlay || g_gameOverlayPinned.load());
         if (gameMetricsPresent) {
@@ -26213,6 +26349,8 @@ DWORD WINAPI RenderThreadProc(void*) {
             secondary.reset();
         }
 
+        g_personalGameStripVisible.store(gameMetricsPresent && !stripActive &&
+            primary.width > 1.0f && primary.height > 1.0f);
         const bool mediaWaveformVisible =
             frameSettings.media && snapshot.media.playing && !stripActive &&
             ((primary.kind == IslandKind::Media && primary.width > 1.0f && primary.height > 1.0f) ||
@@ -26300,7 +26438,17 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         {
             std::lock_guard lock(g_stateMutex);
-            g_state.system.renderFps = ClampInt(static_cast<int>(1.0f / std::max(dt, 0.001f) + 0.5f), 0, 1000);
+            // Update the displayed UI rate on a slower cadence, rather than every frame.
+            static double fpsSampleAt = 0.0;
+            static double fpsSum = 0.0;
+            static unsigned fpsSamples = 0;
+            const double fpsNow = NowSeconds();
+            if (fpsSampleAt == 0.0) fpsSampleAt = fpsNow;
+            if (dt > 0.0f && dt <= 1.0f) { fpsSum += dt; ++fpsSamples; }
+            if (fpsNow - fpsSampleAt >= 0.75) {
+                g_state.system.renderFps = fpsSum > 0.0 ? ClampInt(static_cast<int>(fpsSamples / fpsSum + 0.5), 0, 1000) : 0;
+                fpsSampleAt = fpsNow; fpsSum = 0.0; fpsSamples = 0;
+            }
         }
 
         const bool draggingOrHover = hover || ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 && PtInRect(&pillRect, cursor));
@@ -26311,8 +26459,12 @@ DWORD WINAPI RenderThreadProc(void*) {
         const bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool ctrlHoverCT = hover && (ctrlHeld || browserPassThrough || (g_personalPass.load() && !(GetAsyncKeyState(VK_MENU)&0x8000))) && !g_lookupUi.open && !g_islandDragging;
 
-        SetClickThrough(hwnd, !g_islandDragging && ((primary.kind == IslandKind::Idle && !draggingOrHover && !pinned) ||
-                                  stripActive || ctrlHoverCT || (g_personalPass.load() && !(GetAsyncKeyState(VK_MENU)&0x8000))));
+        const bool altInteract = hover && (GetAsyncKeyState(VK_MENU)&0x8000);
+        const bool interactiveGameStrip = hover && g_personalGameStripVisible.load() && !ctrlHeld;
+        const bool forceInteraction = altInteract || interactiveGameStrip || g_lookupUi.open;
+        SetClickThrough(hwnd, !forceInteraction && !g_islandDragging &&
+            ((primary.kind == IslandKind::Idle && !draggingOrHover && !pinned) ||
+             stripActive || ctrlHoverCT || g_personalPass.load()));
 
         // Check if animating structurally
         if (std::abs(widthSpring.velocity) > 0.01f || std::abs(widthSpring.target - widthSpring.value) > 0.01f ||
@@ -26908,8 +27060,9 @@ void WhTool_ModSettingsChanged() {
 }
 
 void WhTool_ModUninit() {
+    g_running = false;
     if (g_hwnd) {
-        PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+        PostMessageW(g_hwnd, WM_CANCELMODE, 0, 0);
     }
     StopThreads();
     Wh_Log(L"Dynamic Island for Windows unloaded.");

@@ -42,7 +42,7 @@ The Dynamic Island intelligently expands to display context-aware dashboards. Yo
 | **Calendar** | A monthly grid that always fits its rows, with today marked in the accent colour. | ![Calendar](./previews/calendar.png) |
 | **Weather** | Real-time weather stats powered by wttr.in, including wind speed, humidity, and "feels like" temperature. | ![Weather](./previews/weather-v2.png) |
 | **Hardware Monitor** | CPU, RAM, GPU, disk and live network throughput, with load bars that turn amber past 75% and red past 90%. | ![Hardware Monitor](./previews/hardware-monitor.png) |
-| **Game Overlay** | Real-time FPS, CPU, GPU, RAM and disk, sized to whichever metrics you enable. | ![Gamebar](./previews/gamebar-v2.png) |
+| **Game Overlay** | Island render FPS (not game FPS), CPU, GPU, RAM and disk, sized to whichever metrics you enable. | ![Gamebar](./previews/gamebar-v2.png) |
 | **Idle View** | A minimal dashboard with your battery status, digital clock, and sleek pagination dots. | ![Idle](./previews/idle-v2.png) |
 | **Camera Privacy** | Shows a green dot when an app is actively using your webcam. | ![Camera](./previews/camera-detected-v2.png) |
 | **Mic Privacy** | Shows an orange dot when an app is actively using your microphone. | ![Mic](./previews/mic-detected-v2.png) |

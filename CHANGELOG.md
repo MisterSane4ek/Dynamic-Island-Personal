@@ -1,3 +1,10 @@
+## 2.1.0-beta.5
+
+- Centralized native popup tracking, explicit close and shutdown cancellation.
+- Always-visible game overlay metric labels; wider cards and slower UI FPS updates.
+- UI FPS measures the island renderer, not the game.
+- Partial Russian context menu localization. Windows runtime validation pending.
+
 # Changelog
 
 ## 2.1.0-beta.4
@@ -41,3 +48,14 @@ Dashboard, network and tools pages, weather forecast, navigation fixes, timer co
 ## 1.4.x Personal
 
 Dragging, aggregate disk usage, VPN/proxy detection and weather improvements.
+
+### Beta 5 correction
+- Restore native context menu; click the performance strip or press Escape while hovering to exit it. Hide/show hotkey also exits the strip.
+- Keep the strip interactive over browser tabs.
+
+### Beta 5 interaction follow-up
+- Shared Escape dismissal for expanded dashboards, lookup, transient cards and game strip.
+- Preserve selected page and running timer.
+- Restore mouse interaction on the game strip and with Alt; retain native popup appearance.
+- Native popup watchdog cancels on Escape or after 90 seconds.
+- Windows compilation and runtime validation pending.
