@@ -4,7 +4,7 @@
 
 A customizable desktop island for Windows 11, powered by Windhawk.
 
-![Version](https://img.shields.io/badge/version-2.0.3-388bfd?style=flat-square) ![Platform](https://img.shields.io/badge/platform-Windows%2011-30363d?style=flat-square) ![License](https://img.shields.io/badge/license-MIT-30363d?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.1.0--beta.1-388bfd?style=flat-square) ![Platform](https://img.shields.io/badge/platform-Windows%2011-30363d?style=flat-square) ![License](https://img.shields.io/badge/license-MIT-30363d?style=flat-square)
 
 </div>
 
@@ -18,7 +18,7 @@ An unofficial derivative of [Dynamic Island for Windows](https://github.com/devc
 - System overview, aggregate disk usage, network activity and GPU temperature when supported.
 - VPN/proxy indicators (heuristic detection), weather forecast and media controls.
 - Timers, clipboard history (opt-in), application shortcuts and configurable modes.
-- GPU-focused monitoring and usability improvements.
+- Security and resource-management changes in the 2.1 development branch.
 
 ## Installation (experimental)
 
@@ -30,7 +30,7 @@ An unofficial derivative of [Dynamic Island for Windows](https://github.com/devc
 
 ## Known limitations
 
-GPU temperature and VPN detection depend on the system configuration. This historical version predates the 2.1 security and resource-management changes. Known risks include background worker shutdown, unbounded cumulative File Tray storage, settings synchronization, and clipboard privacy. Prefer a later tested version for daily use. See [privacy](PRIVACY.md), [security](SECURITY.md) and [changelog](CHANGELOG.md).
+GPU temperature and VPN detection depend on the system configuration. The beta changes have not been validated with Windhawk on Windows. Shutdown includes a forced termination fallback for the dedicated tool process if workers fail to exit within the deadline; this requires testing. Automatic cleanup of historical File Tray files is not complete. Clipboard filtering cannot reliably identify all secrets. See [privacy](PRIVACY.md), [security](SECURITY.md) and [changelog](CHANGELOG.md).
 
 ## Credits
 

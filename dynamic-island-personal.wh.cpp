@@ -2,11 +2,11 @@
 // @id              dynamic-island-personal
 // @name            Dynamic Island for Windows (Personal)
 // @description     Personal edition: dashboard, media, network, forecast, disks, quick tools, and existing Dynamic Island activities.
-// @version         2.0.3
+// @version         2.1.0-beta.1
 // @author          Himanshu
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
-// @compilerOptions -lole32 -loleaut32 -lshcore -ld2d1 -ldwrite -ldwmapi -lgdi32 -luser32 -lshell32 -lruntimeobject -lwindowscodecs -lsetupapi -lwinhttp -lpdh -lwinmm -liphlpapi
+// @compilerOptions -lole32 -loleaut32 -lshcore -ld2d1 -ldwrite -ldwmapi -lgdi32 -luser32 -lshell32 -lruntimeobject -lwindowscodecs -lsetupapi -lwinhttp -lpdh -lwinmm -liphlpapi -lcrypt32
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -404,7 +404,7 @@ We love community contributions! To ensure high-quality updates, please follow t
   - TimerModule: true
     $name: Focus Timer module
     $description: Enables a Pomodoro-style focus/break timer, startable from the island's right-click menu.
-  - Clipboard: true
+  - Clipboard: false
     $name: Clipboard module
     $description: Shows a quick preview of the text or images you just copied.
   - StatusCountdownProgress: false
@@ -697,6 +697,8 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <string>
 #include <string_view>
 #include <thread>
+#include <functional>
+#include <wincrypt.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1273,7 +1275,7 @@ struct Settings {
     float animationSpeed = 1.0f;
     bool media = true;
     bool mediaAutoExpand = false;
-    bool clipboard = true;
+    bool clipboard = false;
     bool statusCountdownProgress = false;
     bool battery = true;
     bool progress = true;
@@ -1851,6 +1853,34 @@ HANDLE g_lyricsThread = nullptr;
 HANDLE g_notificationThread = nullptr;
 HANDLE g_bluetoothThread = nullptr;
 std::atomic<bool> g_running = false;
+
+std::mutex g_backgroundMutex;
+std::vector<HANDLE> g_backgroundHandles;
+bool g_backgroundAccepting = false;
+DWORD WINAPI PersonalBackgroundEntry(void* arg) {
+    std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(arg));
+    try { (*task)(); } catch (...) { Wh_Log(L"Background task failed"); }
+    return 0;
+}
+template<class F> bool StartBackground(F&& fn) {
+    std::lock_guard lock(g_backgroundMutex);
+    if (!g_backgroundAccepting || !g_running.load()) return false;
+    for (auto it=g_backgroundHandles.begin(); it!=g_backgroundHandles.end();) {
+        if (WaitForSingleObject(*it,0)==WAIT_OBJECT_0) { CloseHandle(*it); it=g_backgroundHandles.erase(it); }
+        else ++it;
+    }
+    if (g_backgroundHandles.size()>=64) return false;
+    try {
+        g_backgroundHandles.reserve(g_backgroundHandles.size()+1);
+        auto task=std::make_unique<std::function<void()>>(std::forward<F>(fn));
+        auto raw=task.release();
+        HANDLE h=CreateThread(nullptr,0,PersonalBackgroundEntry,raw,0,nullptr);
+        if (!h) { delete raw; return false; }
+        g_backgroundHandles.push_back(h);
+        return true;
+    } catch (...) { return false; }
+}
+
 std::atomic<int> g_idleTab = 0;
 // True while a media pill exists, i.e. while the Lyrics tab can be shown.
 // Set by the render loop; read by ActiveTabCount().
@@ -2184,6 +2214,7 @@ enum class UiLanguage {
 
 std::atomic<int> g_uiLanguage{static_cast<int>(UiLanguage::English)};
 std::vector<std::wstring> g_personalClipboard;
+double g_personalClipboardLastCapture=0;
 std::atomic<int> g_personalGpuTemp{-1};
 double g_personalWatchStart = 0, g_personalWatchElapsed = 0;
 bool g_personalWatchRunning = false;
@@ -3004,7 +3035,7 @@ inline HMONITOR GetAnchorMonitorFor(int targetMonitor) {
 }
 
 inline HMONITOR GetAnchorMonitor() {
-    return GetAnchorMonitorFor(g_settings.targetMonitor);
+    return GetAnchorMonitorFor(GetSettingsCopy().targetMonitor);
 }
 
 // Returns the DPI scale factor for a given monitor (1.0 = 96 DPI = 100%)
@@ -3711,7 +3742,7 @@ void LoadSettings() {
     next.clockAccentGlow = Wh_GetIntSetting(L"Themes.ClockAccentGlow") != 0;
     bool settingsChangedWhileHidden = (g_autoHiddenParked.load() || g_manuallyHidden.load());
     bool unhideRequested = (next.autoHideIdleSeconds == 0) ||
-                           (next.unhideOnHover && !g_settings.unhideOnHover);
+                           (next.unhideOnHover && !GetSettingsCopy().unhideOnHover);
     if (unhideRequested || (settingsChangedWhileHidden && next.autoHideIdleSeconds == 0)) {
         g_autoHiddenParked = false;
         g_manuallyHidden = false;
@@ -4033,7 +4064,7 @@ HWND CreateBackdropWindow(HWND owner) {
     // bring the backdrop window in front of the island, completely covering the island's
     // content (text, icons, album art) with blur/acrylic. Unowned popups stay behind the island.
     DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-    if (g_settings.alwaysOnTop) exStyle |= WS_EX_TOPMOST;
+    if (GetSettingsCopy().alwaysOnTop) exStyle |= WS_EX_TOPMOST;
     HWND hwnd = CreateWindowExW(exStyle, kClassName, L"", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr,
                                 inst, nullptr);
     if (!hwnd) return nullptr;
@@ -4168,7 +4199,7 @@ void Sync(HWND island, POINT origin, const D2D1_RECT_F* rects, const float* radi
         geom[i] = {x, y, w, h, radius, notch ? radius : 0, true};
     }
 
-    const bool wantTopMost = g_settings.alwaysOnTop;
+    const bool wantTopMost = GetSettingsCopy().alwaysOnTop;
     bool unchanged = g_lastSync.island == island && g_lastSync.origin.x == origin.x &&
                      g_lastSync.origin.y == origin.y && g_lastSync.count == count &&
                      g_lastSync.material == static_cast<int>(material) &&
@@ -4254,7 +4285,7 @@ void Sync(HWND island, POINT origin, const D2D1_RECT_F* rects, const float* radi
 // The backdrop picks up a material or tint change on the next frame; turning it
 // off hides the DWM windows immediately so the blur does not linger a frame.
 void ApplyBackdropMaterial(HWND) {
-    if (g_settings.backdropMaterial == BackdropMaterial::None) {
+    if (GetSettingsCopy().backdropMaterial == BackdropMaterial::None) {
         DwmBackdrop::HideAll();
     }
     g_layoutDirty = true;
@@ -4281,11 +4312,11 @@ void ApplyHideShowHotkey() {
         g_hotkeyRegistered = false;
     }
 
-    if (g_settings.hideShowHotkeyEnabled) {
-        if (RegisterHotKey(g_hwnd, ID_HIDE_SHOW_HOTKEY, g_settings.hideShowModifiers,
-                           g_settings.hideShowVk)) {
-            g_registeredHotkeyModifiers = g_settings.hideShowModifiers;
-            g_registeredHotkeyVk = g_settings.hideShowVk;
+    if (GetSettingsCopy().hideShowHotkeyEnabled) {
+        if (RegisterHotKey(g_hwnd, ID_HIDE_SHOW_HOTKEY, GetSettingsCopy().hideShowModifiers,
+                           GetSettingsCopy().hideShowVk)) {
+            g_registeredHotkeyModifiers = GetSettingsCopy().hideShowModifiers;
+            g_registeredHotkeyVk = GetSettingsCopy().hideShowVk;
             g_hotkeyRegistered = true;
         } else {
             Wh_Log(L"Failed to register hide/show hotkey (error %lu).", GetLastError());
@@ -4317,11 +4348,11 @@ RECT GetAnchorWorkRect(HMONITOR* outMonitor = nullptr) {
 // edges, so the pill's own height is recovered before measuring how expanded it
 // is.
 int ResolveOffsetY(float windowHeight) {
-    if (!g_settings.separateExpandedOffsetY) {
-        return g_settings.offsetY;
+    if (!GetSettingsCopy().separateExpandedOffsetY) {
+        return GetSettingsCopy().offsetY;
     }
 
-    const float scale = std::max(0.05f, g_settings.sizeScale);
+    const float scale = std::max(0.05f, GetSettingsCopy().sizeScale);
     const float pillHeight = std::max(0.0f, windowHeight - kRenderPadY * 2.0f) / scale;
 
     // Collapsed alert pills are ~44px tall in content space; the expanded
@@ -4331,8 +4362,8 @@ int ResolveOffsetY(float windowHeight) {
     const float t = (span <= 1.0f) ? 0.0f
                                    : Clamp((pillHeight - kCollapsedHeight) / span, 0.0f, 1.0f);
 
-    const float collapsed = static_cast<float>(g_settings.offsetY);
-    const float expanded = static_cast<float>(g_settings.offsetYExpanded);
+    const float collapsed = static_cast<float>(GetSettingsCopy().offsetY);
+    const float expanded = static_cast<float>(GetSettingsCopy().offsetYExpanded);
     return static_cast<int>(std::lround(collapsed + (expanded - collapsed) * t));
 }
 
@@ -4342,13 +4373,13 @@ int ResolveOffsetY(float windowHeight) {
 // wobble ~1px while its width animated.
 POINT ComputeOverlayOrigin(int height, float pillWidth, float* subX) {
     RECT work = GetAnchorWorkRect();
-    const bool flushTop = g_settings.notchStyle || g_settings.borderMergedMode;
+    const bool flushTop = GetSettingsCopy().notchStyle || GetSettingsCopy().borderMergedMode;
     const float workW = static_cast<float>(work.right - work.left);
 
     float pillLeft = work.left + (workW - pillWidth) * 0.5f;
     int y = flushTop ? work.top : (work.top + 8);
 
-    switch (g_settings.position) {
+    switch (GetSettingsCopy().position) {
         case Position::TopLeft:
             pillLeft = work.left + 16.0f;
             break;
@@ -4371,7 +4402,7 @@ POINT ComputeOverlayOrigin(int height, float pillWidth, float* subX) {
             break;
     }
 
-    pillLeft += static_cast<float>(g_settings.offsetX);
+    pillLeft += static_cast<float>(GetSettingsCopy().offsetX);
     const float windowLeft = pillLeft - kRenderPadX;
     const float windowLeftFloor = std::floor(windowLeft);
     if (subX) {
@@ -4494,7 +4525,7 @@ StageLayout ComputeStageLayout(const Settings& settings, float pillW, float pill
 // here: UpdateLayeredWindow sets them together with the new pixels, so the window
 // never moves or resizes in a separate step from its content.
 void ApplyOverlayZOrder(HWND hwnd, int width, int height) {
-    HWND zOrder = g_settings.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST;
+    HWND zOrder = GetSettingsCopy().alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST;
 
     // Yield to the screen-clip overlay.
     const bool yieldToClipUi = Backdrop::ClipUiActiveCached();
@@ -4548,7 +4579,7 @@ bool IsShellOwnedWindow(HWND hwnd) {
 // keeps this from turning into a z-order tug-of-war or from stealing focus
 // surfaces away from Windows.
 void EnsureTopmost(HWND hwnd, const RECT* pillScreenRect = nullptr) {
-    if (!g_settings.alwaysOnTop || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) {
+    if (!GetSettingsCopy().alwaysOnTop || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) {
         return;
     }
     if (Backdrop::ClipUiActiveCached()) {
@@ -4610,15 +4641,15 @@ void EnsureTopmost(HWND hwnd, const RECT* pillScreenRect = nullptr) {
 
 RECT GetIslandDockRect() {
     RECT work = GetAnchorWorkRect();
-    const float scale = g_settings.sizeScale;
+    const float scale = GetSettingsCopy().sizeScale;
     const int dockWidth = static_cast<int>(std::max(280.0f, 340.0f * scale));
     const int dockHeight = static_cast<int>(std::max(48.0f, 56.0f * scale));
-    const bool flushTop = g_settings.notchStyle || g_settings.borderMergedMode;
+    const bool flushTop = GetSettingsCopy().notchStyle || GetSettingsCopy().borderMergedMode;
 
     int x = work.left + (work.right - work.left - dockWidth) / 2;
     int y = flushTop ? work.top : (work.top + 8);
 
-    switch (g_settings.position) {
+    switch (GetSettingsCopy().position) {
         case Position::TopLeft:
             x = work.left + 16;
             y = flushTop ? work.top : (work.top + 8);
@@ -4644,10 +4675,10 @@ RECT GetIslandDockRect() {
             break;
     }
 
-    x += g_settings.offsetX;
+    x += GetSettingsCopy().offsetX;
     // The dock rect is the hover target for a hidden island, which is always in
     // its collapsed state, so it follows the collapsed offset.
-    y += g_settings.offsetY;
+    y += GetSettingsCopy().offsetY;
     if (g_dragX || g_dragY) {
         POINT origin = {x + g_dragX, y + g_dragY};
         ClampPersonalOrigin(origin, work, 0, 0, static_cast<float>(dockWidth), static_cast<float>(dockHeight));
@@ -4658,7 +4689,7 @@ RECT GetIslandDockRect() {
     RECT r;
     r.left = x;
     r.right = x + dockWidth;
-    if (IsBottomPosition(g_settings.position)) {
+    if (IsBottomPosition(GetSettingsCopy().position)) {
         r.top = y;
         r.bottom = std::max(static_cast<int>(work.bottom), y + dockHeight + 20);
     } else {
@@ -4686,6 +4717,7 @@ bool DecodeImageBytesToPixels(const std::vector<uint8_t>& bytes, BitmapPixels* o
     }
 
     void* locked = GlobalLock(mem);
+    if (!locked) { GlobalFree(mem); return false; }
     memcpy(locked, bytes.data(), bytes.size());
     GlobalUnlock(mem);
 
@@ -4850,7 +4882,7 @@ bool DecodeImageBytesToPixels(const std::vector<uint8_t>& bytes, BitmapPixels* o
             const float rawG = static_cast<float>(poolG * invC) / 255.0f;
             const float rawB = static_cast<float>(poolB * invC) / 255.0f;
 
-            D2D1_COLOR_F bgColor = g_settings.pillBgColor;
+            D2D1_COLOR_F bgColor = GetSettingsCopy().pillBgColor;
             if (bgColor.a <= 0.0f) {
                 bgColor = D2D1::ColorF(0.031f, 0.031f, 0.039f, 1.0f); // Obsidian default #08080A
             }
@@ -6006,7 +6038,7 @@ DWORD WINAPI MediaThreadProc(void*) {
 
         if (trackJustChanged) {
             g_layoutDirty = true;
-            if (g_settings.mediaAutoExpand) {
+            if (GetSettingsCopy().mediaAutoExpand) {
                 TriggerNudge();
             }
         }
@@ -6076,7 +6108,7 @@ NTSTATUS NTAPI WnfDndCallback(
     }
 
     const bool prev = g_isDnDActive.exchange(active);
-    if (prev != active && g_settings.doNotDisturbIndicator) {
+    if (prev != active && GetSettingsCopy().doNotDisturbIndicator) {
         {
             std::lock_guard lock(g_stateMutex);
             g_state.doNotDisturb.active = true;
@@ -6218,7 +6250,7 @@ DWORD WINAPI NotificationThreadProc(void*) {
                             // Immediately mark as seen so we don't process it again
                             seenIds.insert(id);
 
-                            if (g_settings.notificationRespectDnD && g_isDnDActive.load()) {
+                            if (GetSettingsCopy().notificationRespectDnD && g_isDnDActive.load()) {
                                 continue;
                             }
 
@@ -6589,7 +6621,7 @@ void HandleBluetoothConnected(
         cache[std::wstring(info.Id().c_str())] = BluetoothTrackedDevice{name, category};
     }
 
-    if (!g_settings.bluetoothIndicator) {
+    if (!GetSettingsCopy().bluetoothIndicator) {
         return;
     }
 
@@ -6604,7 +6636,7 @@ void HandleBluetoothConnected(
     snapshot.deviceName = name;
     snapshot.category = category;
     snapshot.expiresAt = NowSeconds() + 4.0;
-    snapshot.batteryPercent = g_settings.bluetoothShowBattery
+    snapshot.batteryPercent = GetSettingsCopy().bluetoothShowBattery
         ? TryReadBluetoothBatteryPercent(info.Id())
         : -1;
 
@@ -6619,11 +6651,11 @@ void HandleBluetoothConnected(
     // query the device. Keep retrying in the background for a while; if a
     // value shows up and this connection is still the one being displayed,
     // patch it into the live state and re-render.
-    if (g_settings.bluetoothShowBattery && snapshot.batteryPercent < 0) {
-        std::thread([deviceId, myGeneration]() {
+    if (GetSettingsCopy().bluetoothShowBattery && snapshot.batteryPercent < 0) {
+        StartBackground([deviceId, myGeneration]() {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             for (int attempt = 0; attempt < 6; ++attempt) {
-                Sleep(1500);
+                if (WaitForSingleObject(g_stopEvent,1500)!=WAIT_TIMEOUT) break;
                 if (g_bluetoothConnectGeneration.load() != myGeneration) {
                     break;  // a newer connect/disconnect event superseded this one
                 }
@@ -6641,7 +6673,7 @@ void HandleBluetoothConnected(
                 }
             }
             winrt::uninit_apartment();
-        }).detach();
+        });
     }
 }
 
@@ -6657,7 +6689,7 @@ void HandleBluetoothDisconnected(
         PostMessageW(recheckHwnd, WM_NULL, 0, 0);
     }
 
-    if (!g_settings.bluetoothIndicator) {
+    if (!GetSettingsCopy().bluetoothIndicator) {
         return;
     }
 
@@ -7077,51 +7109,7 @@ void PushAudioChunks(BYTE* data, UINT32 frames, WAVEFORMATEX* format) {
 }
 
 // --- Weather Fetching Helpers ---
-std::string HttpGet(const wchar_t* host, const wchar_t* path, bool https = true) {
-    std::string response;
-    HINTERNET hSession = WinHttpOpen(L"DynamicIsland/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        Wh_Log(L"Weather HttpGet: WinHttpOpen failed with error %lu", GetLastError());
-        return response;
-    }
-
-    HINTERNET hConnect = WinHttpConnect(hSession, host, https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT, 0);
-    if (hConnect) {
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
-        if (hRequest) {
-            if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hRequest, nullptr)) {
-                DWORD size = 0;
-                DWORD downloaded = 0;
-                do {
-                    if (WinHttpQueryDataAvailable(hRequest, &size) && size > 0) {
-                        std::vector<char> buffer(size + 1);
-                        if (WinHttpReadData(hRequest, buffer.data(), size, &downloaded)) {
-                            buffer[downloaded] = '\0';
-                            response.append(buffer.data());
-                        } else {
-                            Wh_Log(L"Weather HttpGet: WinHttpReadData failed with error %lu", GetLastError());
-                        }
-                    }
-                } while (size > 0);
-            } else {
-                Wh_Log(L"Weather HttpGet: WinHttpSendRequest/ReceiveResponse failed with error %lu", GetLastError());
-            }
-            WinHttpCloseHandle(hRequest);
-        } else {
-            Wh_Log(L"Weather HttpGet: WinHttpOpenRequest failed with error %lu", GetLastError());
-        }
-        WinHttpCloseHandle(hConnect);
-    } else {
-        Wh_Log(L"Weather HttpGet: WinHttpConnect failed with error %lu", GetLastError());
-    }
-    WinHttpCloseHandle(hSession);
-    return response;
-}
-
-// HTTP GET that distinguishes "the server answered" from "the transport failed".
-// HttpGet() above returns an empty string for both, which is why a lyrics cache
-// cannot be built on it: a dropped connection would look like "no lyrics".
+// Bounded HTTPS transport.
 struct HttpResult {
     bool ok = false;     // headers received AND the body was read to the end
     DWORD status = 0;    // HTTP status, valid only when ok
@@ -7136,6 +7124,7 @@ struct HttpResult {
 
 HttpResult HttpGetEx(const wchar_t* host, const wchar_t* path, bool https, const wchar_t* userAgent, bool automaticProxy = false) {
     HttpResult result;
+    if (!https || !g_running.load()) return result;
     HINTERNET hSession = WinHttpOpen(userAgent, automaticProxy ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
@@ -7143,7 +7132,7 @@ HttpResult HttpGetEx(const wchar_t* host, const wchar_t* path, bool https, const
     }
     // resolve, connect, send, receive (ms). Without these a dead network can park
     // the lyrics thread for a very long time.
-    WinHttpSetTimeouts(hSession, 8000, 8000, 10000, 15000);
+    WinHttpSetTimeouts(hSession, 5000, 5000, 8000, 8000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, host,
                                         https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT, 0);
@@ -7152,6 +7141,10 @@ HttpResult HttpGetEx(const wchar_t* host, const wchar_t* path, bool https, const
                                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                 https ? WINHTTP_FLAG_SECURE : 0);
         if (hRequest) {
+            DWORD redirect=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if (!WinHttpSetOption(hRequest,WINHTTP_OPTION_REDIRECT_POLICY,&redirect,sizeof(redirect))) {
+                WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return result;
+            }
             if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(hRequest, nullptr)) {
@@ -7162,27 +7155,21 @@ HttpResult HttpGetEx(const wchar_t* host, const wchar_t* path, bool https, const
                                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
                                         WINHTTP_NO_HEADER_INDEX)) {
                     bool readOk = true;
+                    constexpr size_t cap=4u*1024u*1024u;
+                    std::array<char,16384> buffer{};
+                    const ULONGLONG bodyDeadline=GetTickCount64()+20000;
                     for (;;) {
-                        DWORD size = 0;
-                        if (!WinHttpQueryDataAvailable(hRequest, &size)) {
-                            readOk = false;
-                            break;
-                        }
-                        if (size == 0) {
-                            break;
-                        }
-                        std::vector<char> buffer(size);
-                        DWORD downloaded = 0;
-                        if (!WinHttpReadData(hRequest, buffer.data(), size, &downloaded)) {
-                            readOk = false;
-                            break;
-                        }
-                        result.body.append(buffer.data(), downloaded);
-                        if (result.body.size() > 4u * 1024u * 1024u) {  // sanity cap
-                            readOk = false;
-                            break;
-                        }
+                        if (!g_running.load() || GetTickCount64()>=bodyDeadline) { readOk=false; break; }
+                        DWORD available=0;
+                        if (!WinHttpQueryDataAvailable(hRequest,&available)) { readOk=false; break; }
+                        if (!available) break;
+                        if (available>cap-result.body.size()) { readOk=false; break; }
+                        DWORD got=0;
+                        DWORD want=std::min<DWORD>(available,static_cast<DWORD>(buffer.size()));
+                        if (!WinHttpReadData(hRequest,buffer.data(),want,&got) || !got || got>want) { readOk=false; break; }
+                        result.body.append(buffer.data(),got);
                     }
+                    if (!readOk) result.body.clear();
                     if (readOk) {
                         result.ok = true;
                         result.status = status;
@@ -7202,21 +7189,6 @@ HttpResult HttpGetEx(const wchar_t* host, const wchar_t* path, bool https, const
 // non-ASCII character produced a malformed request; wttr.in then answered with
 // an error page that the parser happily turned into "0 degrees".
 std::wstring PercentEncodeUtf8(const std::wstring& text) {
-    // Some users worked around the old space-only escaping by typing the escape
-    // themselves ("New%20York"). Re-encoding that would send "New%2520York", so
-    // an already-encoded value is passed through untouched. Only the exact
-    // "%XX" shape counts, so a literal percent sign in a name still encodes.
-    auto looksPreEncoded = [](const std::wstring& value) {
-        const size_t pos = value.find(L'%');
-        if (pos == std::wstring::npos || pos + 2 >= value.size()) {
-            return false;
-        }
-        return iswxdigit(value[pos + 1]) && iswxdigit(value[pos + 2]);
-    };
-    if (looksPreEncoded(text)) {
-        return text;
-    }
-
     const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
     if (bytes <= 1) {
         return std::wstring();
@@ -7276,13 +7248,13 @@ bool PersonalDailyArray(const std::string& json, const char* key, std::array<int
 }
 bool PersonalWeatherFallback(const std::wstring& city, bool fahrenheit, WeatherSnapshot& out) {
     if (city.empty()) return false;
-    auto geo = HttpGetEx(L"geocoding-api.open-meteo.com", (L"/v1/search?count=1&name=" + PercentEncodeUtf8(city)).c_str(), true, L"DynamicIsland/2.0.3", true);
+    auto geo = HttpGetEx(L"geocoding-api.open-meteo.com", (L"/v1/search?count=1&name=" + PercentEncodeUtf8(city)).c_str(), true, L"DynamicIsland/2.1.0-beta.1", true);
     double lat, lon;
     if (!geo.ok || geo.status != 200 || !PersonalWeatherNumber(geo.body, "latitude", lat) || !PersonalWeatherNumber(geo.body, "longitude", lon)) return false;
     std::wstring path = L"/v1/forecast?latitude=" + std::to_wstring(lat) + L"&longitude=" + std::to_wstring(lon) +
         L"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m&daily=temperature_2m_min,temperature_2m_max,weather_code,precipitation_probability_max&timezone=auto&forecast_days=3";
     if (fahrenheit) path += L"&temperature_unit=fahrenheit&wind_speed_unit=mph";
-    auto res = HttpGetEx(L"api.open-meteo.com", path.c_str(), true, L"DynamicIsland/2.0.3", true);
+    auto res = HttpGetEx(L"api.open-meteo.com", path.c_str(), true, L"DynamicIsland/2.1.0-beta.1", true);
     if (!res.ok || res.status != 200) return false;
     auto pos = res.body.find("\"current\"");
     if (pos == std::string::npos) return false;
@@ -7355,7 +7327,7 @@ DWORD WINAPI WeatherThreadProc(void*) {
         std::string wRes;
         if(!weatherCommitted && WaitForSingleObject(g_stopEvent,0)==WAIT_TIMEOUT) {
             Wh_Log(L"Weather: Requesting weather from wttr.in/host: wttr.in, path: %s", url.c_str());
-            auto weatherResponse=HttpGetEx(L"wttr.in",url.c_str(),true,L"DynamicIsland/2.0.3",true);
+            auto weatherResponse=HttpGetEx(L"wttr.in",url.c_str(),true,L"DynamicIsland/2.1.0-beta.1",true);
             if(weatherResponse.ok && weatherResponse.status==200) wRes=std::move(weatherResponse.body);
         }
 
@@ -9583,7 +9555,7 @@ void UpdateBrightnessSnapshot() {
     // not the user moving the slider, so that sample only resets the baseline.
     const bool changed = g_brightnessInitialized && level != g_lastBrightness &&
                          power.ACLineStatus == g_brightnessPowerSource;
-    if (changed && g_settings.brightness) {
+    if (changed && GetSettingsCopy().brightness) {
         g_state.brightness.active = true;
         g_state.brightness.percent = level;
         g_state.brightness.expiresAt = NowSeconds() + 1.8;
@@ -9757,8 +9729,8 @@ void UpdateProgressSnapshot() {
 void UpdatePrivacyIndicators() {
     std::wstring micApp;
     std::wstring camApp;
-    const bool mic = (g_settings.privacyDots && g_settings.privacyDotsMic) ? IsMicrophoneActive(&micApp) : false;
-    const bool cam = (g_settings.privacyDots && g_settings.privacyDotsCam) ? IsCameraActive(&camApp) : false;
+    const bool mic = (GetSettingsCopy().privacyDots && GetSettingsCopy().privacyDotsMic) ? IsMicrophoneActive(&micApp) : false;
+    const bool cam = (GetSettingsCopy().privacyDots && GetSettingsCopy().privacyDotsCam) ? IsCameraActive(&camApp) : false;
     std::lock_guard lock(g_stateMutex);
     g_state.system.micActive = mic;
     g_state.system.cameraActive = cam;
@@ -9967,9 +9939,9 @@ void CaptureShellNotification(HWND hwnd) {
 
     // Spawn a background thread to extract the full rich text body of the toast using UI Automation.
     // Modern Windows Toasts often only provide the App Name via GetWindowTextW, leaving the body hidden in the XAML tree.
-    std::thread([hwnd]() {
+    StartBackground([hwnd]() {
         try {
-            Sleep(400); // Give the heavy UWP XAML tree enough time to fully construct the text nodes
+            if (WaitForSingleObject(g_stopEvent,400)!=WAIT_TIMEOUT) return; // Give the heavy UWP XAML tree enough time to fully construct the text nodes
             if (!IsWindow(hwnd)) return;
             HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             if (SUCCEEDED(hr)) {
@@ -10046,7 +10018,7 @@ void CaptureShellNotification(HWND hwnd) {
             }
         } catch (...) {
         }
-    }).detach();
+    });
 }
 
 void PersonalCaptureClipboard(HWND hwnd) {
@@ -10078,6 +10050,12 @@ void PersonalCaptureClipboard(HWND hwnd) {
     }
     CloseClipboard();
     if(text.empty()) return;
+    const auto lower=ToLowerCopy(text);
+    if (lower.find(L"private key-----")!=std::wstring::npos || lower.find(L"bearer ")!=std::wstring::npos ||
+        lower.find(L"password=")!=std::wstring::npos || lower.find(L"token=")!=std::wstring::npos ||
+        lower.find(L"api_key")!=std::wstring::npos || lower.rfind(L"ghp_",0)==0 || lower.rfind(L"github_pat_",0)==0 ||
+        lower.rfind(L"eyj",0)==0 || (text.size()>=4 && text.size()<=8 && text.find_first_not_of(L"0123456789")==std::wstring::npos)) return;
+    g_personalClipboardLastCapture=NowSeconds();
     auto it=std::find(g_personalClipboard.begin(),g_personalClipboard.end(),text);
     if(it!=g_personalClipboard.end()) g_personalClipboard.erase(it);
     g_personalClipboard.insert(g_personalClipboard.begin(),std::move(text));
@@ -11081,7 +11059,7 @@ void SubmitLookup(const std::wstring& rawText) {
 
     // The query text is deliberately not logged.
     Wh_Log(L"Quick Lookup: request started.");
-    std::thread([id, query, key]() {
+    StartBackground([id, query, key]() {
         try {
             QuickLookup::Result result;
             const QuickLookup::Outcome outcome = QuickLookup::LookupText(query, &result);
@@ -11093,7 +11071,7 @@ void SubmitLookup(const std::wstring& rawText) {
         } catch (...) {
             Wh_Log(L"Quick Lookup: lookup threw an exception.");
         }
-    }).detach();
+    });
 }
 
 void SubmitLookupSelection() {
@@ -11956,10 +11934,11 @@ CaptureOutcome CaptureAudio(bool useMic, int seconds, uint64_t id) {
 HttpResult HttpPostJson(const wchar_t* host, const std::wstring& path, const std::string& body,
                         const wchar_t* userAgent, const wchar_t* headers) {
     HttpResult result;
+    if (!g_running.load()) return result;
     HINTERNET hSession = WinHttpOpen(userAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return result;
-    WinHttpSetTimeouts(hSession, 8000, 8000, 15000, 20000);
+    WinHttpSetTimeouts(hSession, 5000, 5000, 8000, 8000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (hConnect) {
@@ -11967,6 +11946,10 @@ HttpResult HttpPostJson(const wchar_t* host, const std::wstring& path, const std
                                                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                 WINHTTP_FLAG_SECURE);
         if (hRequest) {
+            DWORD redirect=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if (!WinHttpSetOption(hRequest,WINHTTP_OPTION_REDIRECT_POLICY,&redirect,sizeof(redirect))) {
+                WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return result;
+            }
             if (WinHttpSendRequest(hRequest, headers, static_cast<DWORD>(-1L),
                                    const_cast<char*>(body.data()), static_cast<DWORD>(body.size()),
                                    static_cast<DWORD>(body.size()), 0) &&
@@ -11978,16 +11961,21 @@ HttpResult HttpPostJson(const wchar_t* host, const std::wstring& path, const std
                                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
                                         WINHTTP_NO_HEADER_INDEX)) {
                     bool readOk = true;
+                    constexpr size_t cap=4u*1024u*1024u;
+                    std::array<char,16384> buffer{};
+                    const ULONGLONG bodyDeadline=GetTickCount64()+20000;
                     for (;;) {
-                        DWORD size = 0;
-                        if (!WinHttpQueryDataAvailable(hRequest, &size)) { readOk = false; break; }
-                        if (size == 0) break;
-                        std::vector<char> buffer(size);
-                        DWORD downloaded = 0;
-                        if (!WinHttpReadData(hRequest, buffer.data(), size, &downloaded)) { readOk = false; break; }
-                        result.body.append(buffer.data(), downloaded);
-                        if (result.body.size() > 4u * 1024u * 1024u) { readOk = false; break; }
+                        if (!g_running.load() || GetTickCount64()>=bodyDeadline) { readOk=false; break; }
+                        DWORD available=0;
+                        if (!WinHttpQueryDataAvailable(hRequest,&available)) { readOk=false; break; }
+                        if (!available) break;
+                        if (available>cap-result.body.size()) { readOk=false; break; }
+                        DWORD got=0;
+                        DWORD want=std::min<DWORD>(available,static_cast<DWORD>(buffer.size()));
+                        if (!WinHttpReadData(hRequest,buffer.data(),want,&got) || !got || got>want) { readOk=false; break; }
+                        result.body.append(buffer.data(),got);
                     }
+                    if (!readOk) result.body.clear();
                     if (readOk) {
                         result.ok = true;
                         result.status = status;
@@ -12110,7 +12098,10 @@ PixelsRef FetchCover(const std::wstring& url) {
     if (hostEnd == std::wstring::npos) return PixelsRef();
     const std::wstring host = url.substr(8, hostEnd - 8);
     const std::wstring path = url.substr(hostEnd);
-    if (host.empty()) return PixelsRef();
+    const auto lowerHost=ToLowerCopy(host);
+    const std::wstring suffix=L".mzstatic.com";
+    if (lowerHost!=L"mzstatic.com" && !(lowerHost.size()>suffix.size() && lowerHost.compare(lowerHost.size()-suffix.size(),suffix.size(),suffix)==0)) return PixelsRef();
+    if (lowerHost.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789.-")!=std::wstring::npos) return PixelsRef();
 
     const HttpResult r = HttpGetEx(host.c_str(), path.c_str(), true, kUserAgent);
     if (!r.ok || r.status != 200 || r.body.empty()) return PixelsRef();
@@ -12282,7 +12273,7 @@ void StartSongRecognition(HWND hwnd) {
     g_layoutDirty = true;
     TriggerNudge();
 
-    std::thread(ShazamId::Worker, id, s.songIdUseMic, s.songIdSeconds).detach();
+    StartBackground([id, mic=s.songIdUseMic, seconds=s.songIdSeconds] { ShazamId::Worker(id,mic,seconds); });
 }
 
 // Click on the card: open the track page when found, otherwise just dismiss
@@ -12423,7 +12414,7 @@ void ToggleEndpointMute() {
 
 // Shared by the scrubber's live drag updates and its on-release commit.
 void SeekMediaToTicks(int64_t targetTicks) {
-    std::thread([targetTicks]() {
+    StartBackground([targetTicks]() {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         try {
             using Manager = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
@@ -12449,7 +12440,7 @@ void SeekMediaToTicks(int64_t targetTicks) {
                 }
             }
         } catch (...) {}
-    }).detach();
+    });
 }
 
 // Resolves the SMTC session matching the island's current media source, falling
@@ -12489,7 +12480,7 @@ winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession Resolv
 // play/pause straight back. The keys are only synthesized when SMTC could not
 // act at all, where there is nothing to double-drive and no better option.
 void SendMediaTransportCommand(int cmd) {
-    std::thread([cmd]() {
+    StartBackground([cmd]() {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
         bool sessionAttempted = false;
@@ -12532,7 +12523,7 @@ void SendMediaTransportCommand(int cmd) {
             keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, 0);
             keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
         }
-    }).detach();
+    });
 }
 
 struct WindowSearch {
@@ -12844,7 +12835,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     AppendMenuW(menu,MF_STRING,5009,PersonalLabel(L"Modes",L"Режимы"));
     AppendMenuW(menu, MF_STRING, 40, g_manuallyHidden.load() ? L"Show Island" : L"Hide Island");
     AppendMenuW(menu, MF_STRING, 1, L"Dismiss");
-    AppendMenuW(menu, MF_STRING | (g_settings.songRecognition ? 0 : (MF_GRAYED | MF_DISABLED)), 44,
+    AppendMenuW(menu, MF_STRING | (GetSettingsCopy().songRecognition ? 0 : (MF_GRAYED | MF_DISABLED)), 44,
                 L"Identify song");
 
     HMENU timerMenu = CreatePopupMenu();
@@ -12863,7 +12854,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         mediaSourceItems = AppendMediaSourceItems(sourceMenu);
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sourceMenu), Loc(L"Media source"));
     }
-    if (g_settings.fileTrayModule) {
+    if (GetSettingsCopy().fileTrayModule) {
         size_t trayCount = 0;
         {
             std::lock_guard lock(g_stateMutex);
@@ -12883,11 +12874,11 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     {
         // g_settings already reflects any right-click override, so it is the
         // source of truth for which style is active.
-        const int currentShape = g_settings.notchStyle ? 2 : (g_settings.w11Style ? 1 : 0);
+        const int currentShape = GetSettingsCopy().notchStyle ? 2 : (GetSettingsCopy().w11Style ? 1 : 0);
         HMENU shapeMenu = CreatePopupMenu();
         AppendMenuW(shapeMenu, MF_STRING, kShapeMenuIdBase, L"iPhone Pill");
         AppendMenuW(shapeMenu, MF_STRING, kShapeMenuIdBase + 1, L"Windows 11 Flyout");
-        if (IsBottomPosition(g_settings.position)) {
+        if (IsBottomPosition(GetSettingsCopy().position)) {
             AppendMenuW(shapeMenu, MF_STRING | MF_GRAYED | MF_DISABLED, kShapeMenuIdBase + 2,
                         L"macOS Notch (unavailable at bottom)");
         } else {
@@ -12897,7 +12888,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
                            kShapeMenuIdBase + static_cast<UINT>(currentShape), MF_BYCOMMAND);
         // Strip mode is a plain on/off toggle, not one of the three shapes.
         AppendMenuW(shapeMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(shapeMenu, MF_STRING | (g_settings.stripMode ? MF_CHECKED : 0),
+        AppendMenuW(shapeMenu, MF_STRING | (GetSettingsCopy().stripMode ? MF_CHECKED : 0),
                     kShapeMenuIdBase + 3, L"Strip mode");
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(shapeMenu), L"Shape style");
     }
@@ -12909,10 +12900,10 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
                 L"Show lyrics on collapsed island");
     AppendMenuW(menu,
                 MF_STRING | (Wh_GetIntValue(L"LyricsPinnedFirst", 0) ? MF_CHECKED : 0) |
-                    (g_settings.lyrics ? 0 : (MF_GRAYED | MF_DISABLED)),
+                    (GetSettingsCopy().lyrics ? 0 : (MF_GRAYED | MF_DISABLED)),
                 14, L"Pin lyrics as first tab");
     AppendMenuW(menu,
-                MF_STRING | (g_settings.mediaTabLyrics ? MF_CHECKED : 0),
+                MF_STRING | (GetSettingsCopy().mediaTabLyrics ? MF_CHECKED : 0),
                 15, L"Show lyrics in media tab");
     {
         bool cacheOn = false;
@@ -12971,7 +12962,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacityMenu), L"Transparency");
     // Color theme presets. Built from kThemePalettes and nested in a submenu:
     // nine palettes listed flat would dominate the root menu.
-    const int activeTheme = Wh_GetIntValue(kThemeValueName, static_cast<int>(g_settings.themePreset));
+    const int activeTheme = Wh_GetIntValue(kThemeValueName, static_cast<int>(GetSettingsCopy().themePreset));
     HMENU themeMenu = CreatePopupMenu();
     for (int i = 0; i < kCustomThemeIndex; ++i) {
         AppendMenuW(themeMenu, MF_STRING | (activeTheme == i ? MF_CHECKED : 0),
@@ -13106,7 +13097,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         case kShapeMenuIdBase + 2: {
             const bool wantW11 = (cmd == kShapeMenuIdBase + 1);
             const bool wantNotch = (cmd == kShapeMenuIdBase + 2);
-            if (wantNotch && IsBottomPosition(g_settings.position)) {
+            if (wantNotch && IsBottomPosition(GetSettingsCopy().position)) {
                 break;  // a bottom-anchored island can't be a top-edge notch
             }
             // Both overrides are written every time, so exactly one style is active.
@@ -13119,7 +13110,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         }
         case kShapeMenuIdBase + 3: {
             const int stripSetting = Wh_GetIntSetting(L"Appearance.StripMode") != 0 ? 1 : 0;
-            Wh_SetIntValue(L"StripModeOverride", g_settings.stripMode ? 0 : 1);
+            Wh_SetIntValue(L"StripModeOverride", GetSettingsCopy().stripMode ? 0 : 1);
             Wh_SetIntValue(L"StripModeOverrideBase", stripSetting);
             LoadSettings();
             g_layoutDirty = true;
@@ -14552,11 +14543,11 @@ class Renderer {
     // fake it convincingly and cheaply.
     void DrawSoftShadow(D2D1_RECT_F rect, float radius) {
         // The island sits on top of the backdrop, so a shadow here would darken the blur.
-        if (!g_settings.dropShadow || g_settings.backdropMaterial != BackdropMaterial::None) {
+        if (!GetSettingsCopy().dropShadow || GetSettingsCopy().backdropMaterial != BackdropMaterial::None) {
             return;
         }
 
-        const float spread = Clamp(14.0f * g_settings.sizeScale, 6.0f, kRenderPadY - 4.0f);
+        const float spread = Clamp(14.0f * GetSettingsCopy().sizeScale, 6.0f, kRenderPadY - 4.0f);
         const float yOffset = spread * 0.35f;
         constexpr int kSteps = 7;
 
@@ -14578,8 +14569,8 @@ class Renderer {
             const D2D1_RECT_F shadowRect = D2D1::RectF(
                 rect.left - grow, rect.top - grow * 0.55f + yOffset,
                 rect.right + grow, rect.bottom + grow + yOffset);
-            FillIslandShape(shadowRect, radius + grow, g_settings.w11Style,
-                            g_settings.notchStyle, brush);
+            FillIslandShape(shadowRect, radius + grow, GetSettingsCopy().w11Style,
+                            GetSettingsCopy().notchStyle, brush);
         }
         brush->SetOpacity(1.0f);
     }
@@ -14614,7 +14605,7 @@ class Renderer {
             return;
         }
         brush->SetOpacity(Clamp(botA, 0.0f, 1.0f));
-        FillIslandShape(rect, radius, g_settings.w11Style, g_settings.notchStyle, brush);
+        FillIslandShape(rect, radius, GetSettingsCopy().w11Style, GetSettingsCopy().notchStyle, brush);
     }
 
     // A wide, very soft accent wash bled in from the top of the surface. Driven
@@ -14645,7 +14636,7 @@ class Renderer {
             return;
         }
         brush->SetOpacity(Clamp(strength * settingsOpacity_, 0.0f, 1.0f));
-        FillIslandShape(rect, radius, g_settings.w11Style, g_settings.notchStyle, brush);
+        FillIslandShape(rect, radius, GetSettingsCopy().w11Style, GetSettingsCopy().notchStyle, brush);
     }
 
     // Rounded inner card used by every dashboard, so panels across the media,
@@ -16981,7 +16972,7 @@ class Renderer {
 
         const float dashHeight = rect.bottom - rect.top;
         const float dashRadius = ContentIslandRadius(dashHeight);
-        ComPtr<ID2D1Geometry> dashMask = CreateIslandMaskGeometry(rect, dashRadius, g_settings.notchStyle);
+        ComPtr<ID2D1Geometry> dashMask = CreateIslandMaskGeometry(rect, dashRadius, GetSettingsCopy().notchStyle);
         ID2D1Layer* dashLayer = AcquireLayer();
         const bool haveDashMask = dashMask && dashLayer;
         if (haveDashMask) {
@@ -17184,7 +17175,7 @@ class Renderer {
     void DrawGameOverlay(const SharedState& state, D2D1_RECT_F rect, float unused_scale) {
         (void)unused_scale;
         const float scale = 1.0f;
-        const bool compact = g_settings.gameOverlayCompact;
+        const bool compact = GetSettingsCopy().gameOverlayCompact;
         const GameOverlayLayout::Metrics m = GameOverlayLayout::For(compact);
 
         const float cardTop = rect.top + m.padY;
@@ -17195,7 +17186,7 @@ class Renderer {
         // Frame rate is the number a player actually watches, so it gets a wider
         // card and a larger figure than the percentages beside it. It has no
         // 0-100 ceiling, so it gets no load bar and keeps the plain accent.
-        if (g_settings.gameOverlayShowFps) {
+        if (GetSettingsCopy().gameOverlayShowFps) {
             const D2D1_RECT_F fpsCard = D2D1::RectF(cursorX, cardTop, cursorX + m.fpsW, cardBottom);
             DrawCard(fpsCard, m.radius);
 
@@ -17209,7 +17200,7 @@ class Renderer {
             const float textLeft = fpsCard.left + 28.0f * scale;
             const float textRight = fpsCard.right - 9.0f * scale;
 
-            if (g_settings.showMetricText && smallTextFormat_) {
+            if (GetSettingsCopy().showMetricText && smallTextFormat_) {
                 smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 mutedBrush_->SetOpacity(0.58f);
@@ -17231,7 +17222,7 @@ class Renderer {
                 // Shares the label's left margin so the glyph sits in its own
                 // column and the text column has one straight edge, rather than
                 // the value hanging out to the left of the label above it.
-                const float top = g_settings.showMetricText ? fpsCard.top + 16.0f * scale : cardTop;
+                const float top = GetSettingsCopy().showMetricText ? fpsCard.top + 16.0f * scale : cardTop;
                 target_->DrawTextW(fpsValue, static_cast<UINT32>(wcslen(fpsValue)), fpsFmt,
                                    D2D1::RectF(textLeft, top,
                                                textRight, cardBottom - 3.0f * scale),
@@ -17254,10 +17245,10 @@ class Renderer {
             bool enabled;
         };
         const GameCard cards[] = {
-            {L"CPU", state.system.cpuPercent,              3, g_settings.gameOverlayShowCpu},
-            {L"RAM", state.system.memoryPercent,           4, g_settings.gameOverlayShowRam},
-            {L"GPU", state.system.gpuPercent,              5, g_settings.gameOverlayShowGpu},
-            {L"DISK", 100 - state.system.diskFreePercent,  8, g_settings.gameOverlayShowDisk},
+            {L"CPU", state.system.cpuPercent,              3, GetSettingsCopy().gameOverlayShowCpu},
+            {L"RAM", state.system.memoryPercent,           4, GetSettingsCopy().gameOverlayShowRam},
+            {L"GPU", state.system.gpuPercent,              5, GetSettingsCopy().gameOverlayShowGpu},
+            {L"DISK", 100 - state.system.diskFreePercent,  8, GetSettingsCopy().gameOverlayShowDisk},
         };
 
         for (const GameCard& card : cards) {
@@ -17303,7 +17294,7 @@ class Renderer {
         const float textRight = rect.right - 8.0f * scale;
 
         // Label above value above bar, matching the hardware dashboard exactly.
-        if (g_settings.showMetricText && smallTextFormat_) {
+        if (GetSettingsCopy().showMetricText && smallTextFormat_) {
             smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             mutedBrush_->SetOpacity(0.58f);
@@ -17327,7 +17318,7 @@ class Renderer {
             textBrush_->SetOpacity(0.95f);
             // Aligned with the label above it, so the glyph owns the left column
             // and label/value share one straight edge.
-            const float valueTop = g_settings.showMetricText ? rect.top + 17.0f * scale
+            const float valueTop = GetSettingsCopy().showMetricText ? rect.top + 17.0f * scale
                                                              : rect.top + 4.0f * scale;
             target_->DrawTextW(value, static_cast<UINT32>(wcslen(value)), textFormat_.Get(),
                                D2D1::RectF(textLeft, valueTop,
@@ -17557,7 +17548,7 @@ class Renderer {
         g_mediaHitTop.store(rect.top, std::memory_order_relaxed);
         g_mediaHitRight.store(rect.right, std::memory_order_relaxed);
         g_mediaHitBottom.store(rect.bottom, std::memory_order_relaxed);
-        g_mediaHitScale.store(g_settings.sizeScale, std::memory_order_relaxed);
+        g_mediaHitScale.store(GetSettingsCopy().sizeScale, std::memory_order_relaxed);
         g_mediaHitTrim.store(rightTrim, std::memory_order_relaxed);
         g_mediaHitStamp.store(GetTickCount64(), std::memory_order_relaxed);
 
@@ -17572,10 +17563,10 @@ class Renderer {
     // stadium corner arc grew with the size scale until it cut across the album
     // art's top-left corner (visible from roughly 2x upwards).
     float ContentIslandRadius(float contentHeight) const {
-        if (g_settings.notchStyle) {
+        if (GetSettingsCopy().notchStyle) {
             return 16.0f;
         }
-        if (g_settings.w11Style) {
+        if (GetSettingsCopy().w11Style) {
             return 8.0f;
         }
         return std::min(contentHeight * 0.5f, 44.0f);
@@ -21104,7 +21095,7 @@ class Renderer {
     }
 
     void DrawCountdownProgress(float left, float right, float bottom, float progress) {
-        if (!g_settings.statusCountdownProgress) return;
+        if (!GetSettingsCopy().statusCountdownProgress) return;
         const float h = 2.5f;
         D2D1_RECT_F track = D2D1::RectF(left, bottom - h, right, bottom);
         ComPtr<ID2D1SolidColorBrush> trackBrush;
@@ -21165,7 +21156,7 @@ class Renderer {
         }
 
         const float tx = badge.right + 14.0f;
-        const bool showBar = g_settings.statusCountdownProgress;
+        const bool showBar = GetSettingsCopy().statusCountdownProgress;
         D2D1_RECT_F titleRect = showBar
             ? D2D1::RectF(tx, cy - 18.0f, rect.right - 14.0f, cy - 2.0f)
             : D2D1::RectF(tx, cy - 16.0f, rect.right - 14.0f, cy - 1.0f);
@@ -21240,7 +21231,7 @@ class Renderer {
         }
 
         const float tx = badge.right + 14.0f;
-        const bool showBar = g_settings.statusCountdownProgress;
+        const bool showBar = GetSettingsCopy().statusCountdownProgress;
         D2D1_RECT_F appRect = showBar
             ? D2D1::RectF(tx, cy - 18.0f, rect.right - 14.0f, cy - 2.0f)
             : D2D1::RectF(tx, cy - 16.0f, rect.right - 14.0f, cy - 1.0f);
@@ -21535,7 +21526,7 @@ class Renderer {
         target_->FillEllipse(D2D1::Ellipse(dotCenter, 4.5f, 4.5f), dotBrush.Get());
 
         const float tx = badge.right + 14.0f;
-        const bool showBar = g_settings.statusCountdownProgress;
+        const bool showBar = GetSettingsCopy().statusCountdownProgress;
         const double now = NowSeconds();
         const float ttl = 3.0f;
         const float remaining = Clamp(static_cast<float>(state.device.expiresAt - now), 0.0f, ttl);
@@ -21674,7 +21665,7 @@ class Renderer {
 
         const bool connected = state.bluetoothDevice.connected;
         const int battery = state.bluetoothDevice.batteryPercent;
-        const bool hasBattery = g_settings.bluetoothShowBattery && battery >= 0;
+        const bool hasBattery = GetSettingsCopy().bluetoothShowBattery && battery >= 0;
 
         const float cy = (rect.top + rect.bottom) * 0.5f;
         const float badgeSz = (rect.bottom - rect.top) - 16.0f;
@@ -21697,7 +21688,7 @@ class Renderer {
         target_->FillEllipse(D2D1::Ellipse(dotCenter, 4.5f, 4.5f), dotBrush.Get());
 
         const float tx = badge.right + 14.0f;
-        const bool showBar = g_settings.statusCountdownProgress;
+        const bool showBar = GetSettingsCopy().statusCountdownProgress;
         const float rightEdge = hasBattery ? rect.right - 62.0f : rect.right - 14.0f;
 
         mutedBrush_->SetOpacity(0.50f);
@@ -23033,7 +23024,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 // hook exists solely to notice Caps Lock and Num Lock for the indicator pill;
 // with that module off it was still running for nothing.
 static bool CapsLockHookWanted() {
-    return g_settings.capsLock;
+    return GetSettingsCopy().capsLock;
 }
 
 // Wakes the keyboard thread so it re-evaluates whether the hook is needed.
@@ -23108,7 +23099,7 @@ std::atomic<int64_t> g_lastMouseWakeCheckMs = 0;
 
 LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && wParam == WM_MOUSEMOVE &&
-        g_settings.unhideOnHover &&
+        GetSettingsCopy().unhideOnHover &&
         g_autoHiddenParked.load(std::memory_order_relaxed)) {
         const int64_t nowMs = static_cast<int64_t>(GetTickCount64());
         const int64_t last = g_lastMouseWakeCheckMs.load(std::memory_order_relaxed);
@@ -23135,7 +23126,7 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 // the hook from startup -- the exact case the gate was added to avoid. Tying it
 // to the parked state means it exists only while the island is actually hidden.
 static bool MouseWakeHookWanted() {
-    return g_settings.unhideOnHover &&
+    return GetSettingsCopy().unhideOnHover &&
            g_autoHiddenParked.load(std::memory_order_relaxed);
 }
 
@@ -23273,6 +23264,23 @@ std::wstring Unescape(const std::string& value) {
     return LyricsCache::Utf8ToWide(out);
 }
 
+
+bool Protect(const std::string& plain,std::string* encrypted) {
+    DATA_BLOB input{static_cast<DWORD>(plain.size()),reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()))}, output{};
+    if (!CryptProtectData(&input,L"Dynamic Island File Tray",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output)) return false;
+    encrypted->assign("DIWFT DPAPI 1\n");
+    encrypted->append(reinterpret_cast<const char*>(output.pbData),output.cbData);
+    LocalFree(output.pbData); return true;
+}
+bool Unprotect(std::string* data) {
+    const std::string header="DIWFT DPAPI 1\n";
+    if (data->compare(0,header.size(),header)!=0) return false;
+    DATA_BLOB input{static_cast<DWORD>(data->size()-header.size()),reinterpret_cast<BYTE*>(data->data()+header.size())},output{};
+    if (!CryptUnprotectData(&input,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output)) return false;
+    data->assign(reinterpret_cast<const char*>(output.pbData),output.cbData);
+    LocalFree(output.pbData); return true;
+}
+
 }  // namespace FileTrayStore
 
 // Writes the current tray to disk. Safe to call from any thread, and never call
@@ -23295,7 +23303,7 @@ void SaveFileTray() {
         std::lock_guard lock(g_stateMutex);
         rows.reserve(g_state.fileTrayItems.size());
         for (const FileTrayItem& item : g_state.fileTrayItems) {
-            rows.push_back(Row{item.isText, item.name, item.isText ? item.text : item.path});
+            if (!item.isText) rows.push_back(Row{false,item.name,item.path});
         }
     }
 
@@ -23322,7 +23330,8 @@ void SaveFileTray() {
         }
     }
 
-    if (!LyricsCache::WriteFileAtomic(file, data)) {
+    std::string encrypted;
+    if (!FileTrayStore::Protect(data,&encrypted) || !LyricsCache::WriteFileAtomic(file, encrypted)) {
         Wh_Log(L"File Tray: could not save %s (error %lu).", file.c_str(), GetLastError());
     }
 }
@@ -23370,6 +23379,11 @@ void LoadFileTray() {
     CloseHandle(h);
 
     static const char kHeader[] = "DIWFT 1\n";
+    if (readOk && data.rfind("DIWFT DPAPI 1\n",0)==0) readOk=FileTrayStore::Unprotect(&data);
+    else if (readOk && data.rfind(kHeader,0)==0) {
+        std::string encrypted;
+        if (!FileTrayStore::Protect(data,&encrypted) || !LyricsCache::WriteFileAtomic(file,encrypted)) Wh_Log(L"Legacy File Tray encryption migration failed");
+    }
     if (!readOk || data.compare(0, sizeof(kHeader) - 1, kHeader) != 0) {
         Wh_Log(L"File Tray: saved list is unreadable; starting empty.");
         return;
@@ -23760,8 +23774,7 @@ HANDLE CreateUniqueDroppedFile(const std::wstring& dir, const std::wstring& name
     return INVALID_HANDLE_VALUE;
 }
 
-bool WriteMediumToFile(STGMEDIUM& medium, HANDLE file) {
-    constexpr uint64_t kMaxBytes = 512ull * 1024 * 1024;
+bool WriteMediumToFile(STGMEDIUM& medium, HANDLE file, uint64_t kMaxBytes) {
     uint64_t total = 0;
 
     if (medium.tymed == TYMED_ISTREAM && medium.pstm) {
@@ -23771,6 +23784,7 @@ bool WriteMediumToFile(STGMEDIUM& medium, HANDLE file) {
         for (;;) {
             ULONG got = 0;
             const HRESULT hr = medium.pstm->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &got);
+            if (FAILED(hr) || got>buffer.size() || got>kMaxBytes-total) return false;
             if (got > 0) {
                 DWORD written = 0;
                 if (!WriteFile(file, buffer.data(), got, &written, nullptr) || written != got) return false;
@@ -23832,9 +23846,27 @@ bool ExtractVirtualFilePaths(IDataObject* data, std::vector<std::wstring>* out) 
     if (!Wh_GetModStoragePath(storagePath, ARRAYSIZE(storagePath))) return false;
     const std::wstring dir = std::wstring(storagePath) + L"\\filetray\\dropped";
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-
+    DWORD dirAttrs=GetFileAttributesW(dir.c_str());
+    DWORD parentAttrs=GetFileAttributesW((std::wstring(storagePath)+L"\\filetray").c_str());
+    if (dirAttrs==INVALID_FILE_ATTRIBUTES || parentAttrs==INVALID_FILE_ATTRIBUTES ||
+        (dirAttrs&FILE_ATTRIBUTE_REPARSE_POINT) || (parentAttrs&FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    constexpr uint64_t totalCap=512ull*1024*1024, operationCap=256ull*1024*1024, fileCap=128ull*1024*1024;
+    uint64_t used=0, operation=0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE find=FindFirstFileW((dir+L"\\*").c_str(),&fd);
+    if (find!=INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) continue;
+            uint64_t bytes=(static_cast<uint64_t>(fd.nFileSizeHigh)<<32)|fd.nFileSizeLow;
+            if (bytes>totalCap-used) { used=totalCap; break; }
+            used+=bytes;
+        } while (FindNextFileW(find,&fd));
+        FindClose(find);
+    } else if (GetLastError()!=ERROR_FILE_NOT_FOUND) return false;
     for (size_t i = 0; i < names.size(); ++i) {
         if (skip[i]) continue;
+        const uint64_t budget=std::min(fileCap,std::min(totalCap-used,operationCap-operation));
+        if (!budget) break;
 
         FORMATETC contentFmt = {TrayFmtFileContents(), nullptr, DVASPECT_CONTENT,
                                 static_cast<LONG>(i), TYMED_ISTREAM | TYMED_HGLOBAL};
@@ -23844,9 +23876,12 @@ bool ExtractVirtualFilePaths(IDataObject* data, std::vector<std::wstring>* out) 
         std::wstring savedPath;
         HANDLE file = CreateUniqueDroppedFile(dir, SanitizeDroppedFileName(names[i]), &savedPath);
         if (file != INVALID_HANDLE_VALUE) {
-            const bool ok = WriteMediumToFile(content, file);
+            const bool ok = WriteMediumToFile(content, file,budget);
+            LARGE_INTEGER actual{};
+            const bool sized=GetFileSizeEx(file,&actual)!=0 && actual.QuadPart>=0 && static_cast<uint64_t>(actual.QuadPart)<=budget;
             CloseHandle(file);
-            if (ok) {
+            if (ok && sized) {
+                used+=static_cast<uint64_t>(actual.QuadPart); operation+=static_cast<uint64_t>(actual.QuadPart);
                 out->push_back(savedPath);
             } else {
                 DeleteFileW(savedPath.c_str());
@@ -24245,7 +24280,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_DROPFILES: {
             HDROP drop = reinterpret_cast<HDROP>(wParam);
-            if (!g_settings.fileTrayModule) {
+            if (!GetSettingsCopy().fileTrayModule) {
                 DragFinish(drop);
                 return 0;
             }
@@ -24302,14 +24337,14 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     g_state.fileTrayItems.push_back(std::move(item));
                 }
 
-                const size_t cap = static_cast<size_t>(std::max(1, g_settings.fileTrayMaxItems));
+                const size_t cap = static_cast<size_t>(std::max(1, GetSettingsCopy().fileTrayMaxItems));
                 while (g_state.fileTrayItems.size() > cap) {
                     g_state.fileTrayItems.erase(g_state.fileTrayItems.begin());
                 }
             }
 
             // Jump to the shelf so the drop is visibly acknowledged.
-            const int trayTab = FileTrayTabIndex(g_settings);
+            const int trayTab = FileTrayTabIndex(GetSettingsCopy());
             if (trayTab >= 0) {
                 g_idleTab = trayTab;
             }
@@ -24343,7 +24378,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_APP_CAPSLOCK: {
-            if (!g_settings.capsLock) return 0;
+            if (!GetSettingsCopy().capsLock) return 0;
             bool isNum = (wParam == VK_NUMLOCK);
             bool capsOn = (lParam & 1) != 0;
             bool numOn = (lParam & 2) != 0;
@@ -24409,7 +24444,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_CLIPBOARDUPDATE:
             PersonalCaptureClipboard(hwnd);
-            if (g_settings.clipboard) CaptureClipboard(hwnd);
+            if (GetSettingsCopy().clipboard) CaptureClipboard(hwnd);
             return 0;
 
 
@@ -24433,7 +24468,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             const int minX = static_cast<int>(kRenderPadX);
             const int maxX = clientRect.right - static_cast<int>(kRenderPadX);
-            const int minY = (g_settings.notchStyle || g_settings.borderMergedMode) ? 0 : static_cast<int>(kRenderPadY);
+            const int minY = (GetSettingsCopy().notchStyle || GetSettingsCopy().borderMergedMode) ? 0 : static_cast<int>(kRenderPadY);
             const int maxY = clientRect.bottom - static_cast<int>(kRenderPadY);
 
             if (maxX > minX && maxY > minY) {
@@ -24488,17 +24523,17 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 bool mediaActive = false;
                 {
                     std::lock_guard lock(g_stateMutex);
-                    mediaActive = g_settings.media && g_state.media.available;
+                    mediaActive = GetSettingsCopy().media && g_state.media.available;
                 }
 
-                const int currentTab = NormalizedTabIndex(g_settings);
-                if (mediaActive && currentTab == MediaTabIndex(g_settings)) {
+                const int currentTab = NormalizedTabIndex(GetSettingsCopy());
+                if (mediaActive && currentTab == MediaTabIndex(GetSettingsCopy())) {
                     const MediaContentPoint cp = MediaContentFromClient(pt.x, pt.y);
                     const bool hoverClickable = MediaArtHitTest(cp) ||
                                                MediaTransportHitTest(cp) != -1 ||
                                                MediaScrubFractionFromContent(cp) >= 0.0f ||
                                                g_hoveredSourceSlot.load(std::memory_order_relaxed) >= 0 ||
-                                               (g_settings.mediaTabLyrics && MediaLyricsButtonHitTest(cp));
+                                               (GetSettingsCopy().mediaTabLyrics && MediaLyricsButtonHitTest(cp));
                     if (hoverClickable) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
@@ -24506,7 +24541,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
 
                 // A File Tray row under the cursor is clickable (opens the file).
-                if (g_settings.fileTrayModule && currentTab == FileTrayTabIndex(g_settings) &&
+                if (GetSettingsCopy().fileTrayModule && currentTab == FileTrayTabIndex(GetSettingsCopy()) &&
                     (g_hoveredFileTrayRow.load(std::memory_order_relaxed) >= 0 ||
                      g_hoveredFileTrayAction.load(std::memory_order_relaxed) != -1)) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -24541,8 +24576,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 // File Tray: remember a press on a row so moving the mouse picks it up
                 // for dragging, while a plain click still opens it.
                 s_trayPressActive = false;
-                if (g_settings.fileTrayModule &&
-                    NormalizedTabIndex(g_settings) == FileTrayTabIndex(g_settings)) {
+                if (GetSettingsCopy().fileTrayModule &&
+                    NormalizedTabIndex(GetSettingsCopy()) == FileTrayTabIndex(GetSettingsCopy())) {
                     const MediaContentPoint tcp = MediaContentFromClient(xPos, yPos);
                     std::lock_guard lock(g_stateMutex);
                     const int count = static_cast<int>(g_state.fileTrayItems.size());
@@ -24560,11 +24595,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 bool mediaActive = false;
                 {
                     std::lock_guard lock(g_stateMutex);
-                    mediaActive = g_settings.media && g_state.media.available;
+                    mediaActive = GetSettingsCopy().media && g_state.media.available;
                 }
 
-                const int currentTab = NormalizedTabIndex(g_settings);
-                if (mediaActive && currentTab == MediaTabIndex(g_settings)) {
+                const int currentTab = NormalizedTabIndex(GetSettingsCopy());
+                if (mediaActive && currentTab == MediaTabIndex(GetSettingsCopy())) {
                     const MediaContentPoint cp = MediaContentFromClient(xPos, yPos);
 
                     // Source dock: remember the held slot for its press animation.
@@ -24648,12 +24683,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             bool mediaActive = false;
             {
                 std::lock_guard lock(g_stateMutex);
-                mediaActive = g_settings.media && g_state.media.available;
+                mediaActive = GetSettingsCopy().media && g_state.media.available;
             }
-            const int currentTab = NormalizedTabIndex(g_settings);
+            const int currentTab = NormalizedTabIndex(GetSettingsCopy());
 
             int hoveredSlot = -1;
-            if (mediaActive && currentTab == MediaTabIndex(g_settings)) {
+            if (mediaActive && currentTab == MediaTabIndex(GetSettingsCopy())) {
                 const MediaContentPoint mediaPt = MediaContentFromClient(xPos, yPos);
                 hoveredSlot = ResolveSourceDockHit(mediaPt).slot;
                 // The dock's right edge overlaps the prev button's slop; the dock wins.
@@ -24668,7 +24703,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             {
                 bool onLyricsBtn = false;
-                if (g_settings.mediaTabLyrics && mediaActive && currentTab == MediaTabIndex(g_settings)) {
+                if (GetSettingsCopy().mediaTabLyrics && mediaActive && currentTab == MediaTabIndex(GetSettingsCopy())) {
                     onLyricsBtn = MediaLyricsButtonHitTest(MediaContentFromClient(xPos, yPos));
                 }
                 if (g_hoveredLyricsBtn.exchange(onLyricsBtn) != onLyricsBtn) {
@@ -24679,7 +24714,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             // File Tray hover: row highlight plus the bin / cut buttons.
             int hoveredRow = -1;
             int hoveredAction = -1;
-            if (g_settings.fileTrayModule && currentTab == FileTrayTabIndex(g_settings)) {
+            if (GetSettingsCopy().fileTrayModule && currentTab == FileTrayTabIndex(GetSettingsCopy())) {
                 size_t trayCount = 0;
                 {
                     std::lock_guard lock(g_stateMutex);
@@ -24828,14 +24863,14 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 std::vector<IslandKind> kinds;
                 {
                     std::lock_guard lock(g_stateMutex);
-                    mediaActive = g_settings.media && g_state.media.available;
-                    kinds = ChooseActivities(g_state, g_settings, NowSeconds());
+                    mediaActive = GetSettingsCopy().media && g_state.media.available;
+                    kinds = ChooseActivities(g_state, GetSettingsCopy(), NowSeconds());
                 }
 
                 // Use the timer rectangle from the last successfully presented frame.
                 if (g_personalTimerHit.valid) {
                     const auto& r=g_personalTimerHit;
-                    const float scale=std::max(0.1f,g_settings.sizeScale);
+                    const float scale=std::max(0.1f,GetSettingsCopy().sizeScale);
                     if (xPos>=r.left && xPos<=r.right && yPos>=r.top && yPos<=r.bottom) {
                         const float fromRight=(r.right-xPos)/scale;
                         bool active=false; { std::lock_guard lock(g_stateMutex); active=g_state.timer.active; }
@@ -24876,10 +24911,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 const bool gameMetricsPresent =
                     !kinds.empty() && kinds[0] == IslandKind::Idle &&
-                    (g_settings.gameOverlay || g_gameOverlayPinned.load());
+                    (GetSettingsCopy().gameOverlay || g_gameOverlayPinned.load());
 
                 bool expanded = g_pinnedExpanded.load() || g_clickExpanded.load();
-                if (!gameMetricsPresent && !g_settings.expandOnHover && !expanded) {
+                if (!gameMetricsPresent && !GetSettingsCopy().expandOnHover && !expanded) {
                     g_clickExpanded = true;
                     g_layoutDirty = true;
                     return 0; // consumed click to expand
@@ -24889,12 +24924,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 GetClientRect(hwnd, &clientRect);
                 const float height = static_cast<float>(clientRect.bottom - clientRect.top);
 
-                const int currentTab = NormalizedTabIndex(g_settings);
+                const int currentTab = NormalizedTabIndex(GetSettingsCopy());
 
                 const MediaContentPoint cp = MediaContentFromClient(xPos, yPos);
                 if (cp.valid && cp.height > 150 && !gameMetricsPresent && !kinds.empty() && (kinds[0]==IslandKind::Idle || kinds[0]==IslandKind::Media)) {
                     const bool mediaPageContext=kinds[0]==IslandKind::Media;
-                    const int total=ActiveTabCount(g_settings);
+                    const int total=ActiveTabCount(GetSettingsCopy());
                     if(total>1 && cp.x>=cp.width-18 && cp.x<=cp.width) {
                         const float startY=cp.height*0.5f-9.0f*(total-1)*0.5f;
                         const int dot=static_cast<int>(std::lround((cp.y-startY)/9.0f));
@@ -24903,7 +24938,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             g_personalPageUntil=NowSeconds()+0.8; g_layoutDirty=true; return 0;
                         }
                     }
-                    if(currentTab==PersonalTabStart(g_settings)+2) {
+                    if(currentTab==PersonalTabStart(GetSettingsCopy())+2) {
                         const bool right=cp.x>cp.width*0.5f;
                         const int section=cp.y>=38 && cp.y<=86?(right?3:2):cp.y>=94 && cp.y<=142?(right?4:1):cp.y>=148?5:0;
                         PersonalToolsMenu(hwnd,section); return 0;
@@ -24919,7 +24954,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 // File Tray: the bin clears the shelf, the cut button removes one file,
                 // and a plain click on a row opens it with its default app. (Dragging a
                 // row out is started from WM_MOUSEMOVE.)
-                if (g_settings.fileTrayModule && currentTab == FileTrayTabIndex(g_settings)) {
+                if (GetSettingsCopy().fileTrayModule && currentTab == FileTrayTabIndex(GetSettingsCopy())) {
                     const bool wasPressed = s_trayPressActive;
                     s_trayPressActive = false;
 
@@ -24998,7 +25033,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     return 0;
                 }
 
-                if (mediaActive && currentTab == MediaTabIndex(g_settings)) {
+                if (mediaActive && currentTab == MediaTabIndex(GetSettingsCopy())) {
                     // Source dock: "+N" opens the list, another slot switches to it.
                     {
                         const DockHit dock = ResolveSourceDockHit(cp);
@@ -25015,7 +25050,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         }
                     }
 
-                    if (g_settings.mediaTabLyrics && MediaLyricsButtonHitTest(cp)) {
+                    if (GetSettingsCopy().mediaTabLyrics && MediaLyricsButtonHitTest(cp)) {
                         g_immersiveLyrics.store(!g_immersiveLyrics.load());
                         g_layoutDirty = true;
                         return 0;
@@ -25041,7 +25076,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
                 if (height > 50.0f) {
                     if (mediaActive) {
-                        if (currentTab == MediaTabIndex(g_settings)) {
+                        if (currentTab == MediaTabIndex(GetSettingsCopy())) {
                             OpenRelevantApp();
                         }
                     } else if (kinds.empty() || kinds[0] != IslandKind::Idle) {
@@ -25063,7 +25098,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_LBUTTONDBLCLK: {
             if(g_personalTimerHit.valid) return 0;
-            if(!g_pinnedExpanded.load() && g_pillClientRect.valid && (g_pillClientRect.bottom-g_pillClientRect.top)>90.0f*g_settings.sizeScale) return 0;
+            if(!g_pinnedExpanded.load() && g_pillClientRect.valid && (g_pillClientRect.bottom-g_pillClientRect.top)>90.0f*GetSettingsCopy().sizeScale) return 0;
             const bool nextVal = !g_pinnedExpanded.load();
             g_pinnedExpanded.store(nextVal);
             Wh_SetIntValue(L"PersonalExplicitPin", nextVal ? 1 : 0);
@@ -25088,8 +25123,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             // gesture; a fresh gesture there falls through and switches tabs as usual.
             // Over the header or the pagination dots the wheel always switches tabs.
             if (g_fileTrayWheelOn.load(std::memory_order_relaxed) &&
-                g_settings.fileTrayModule &&
-                NormalizedTabIndex(g_settings) == FileTrayTabIndex(g_settings)) {
+                GetSettingsCopy().fileTrayModule &&
+                NormalizedTabIndex(GetSettingsCopy()) == FileTrayTabIndex(GetSettingsCopy())) {
                 POINT wheelPt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd, &wheelPt);
                 const MediaContentPoint wheelCp = MediaContentFromClient(wheelPt.x, wheelPt.y);
@@ -25191,7 +25226,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (g_fullscreenOverrideVisible.load()) {
                         g_manuallyHidden = false;
                         Wh_SetIntValue(L"ManuallyHidden", 0);
-                        g_hotkeyUnhideUntil.store(NowSeconds() + (g_settings.autoHideIdleSeconds > 0 ? g_settings.autoHideIdleSeconds : 6.0));
+                        g_hotkeyUnhideUntil.store(NowSeconds() + (GetSettingsCopy().autoHideIdleSeconds > 0 ? GetSettingsCopy().autoHideIdleSeconds : 6.0));
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
                     }
@@ -25206,7 +25241,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         Wh_SetIntValue(L"ManuallyHidden", 0);
                         g_autoHiddenParked = false;
                         g_fullscreenOverrideVisible = true;
-                        g_hotkeyUnhideUntil.store(NowSeconds() + (g_settings.autoHideIdleSeconds > 0 ? g_settings.autoHideIdleSeconds : 6.0));
+                        g_hotkeyUnhideUntil.store(NowSeconds() + (GetSettingsCopy().autoHideIdleSeconds > 0 ? GetSettingsCopy().autoHideIdleSeconds : 6.0));
                         g_layoutDirty = true;
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
@@ -25290,7 +25325,7 @@ DWORD WINAPI RenderThreadProc(void*) {
 
     ApplyHideShowHotkey();
 
-    if (g_settings.autoHideIdleSeconds == 0) {
+    if (GetSettingsCopy().autoHideIdleSeconds == 0) {
         g_manuallyHidden = false;
         Wh_SetIntValue(L"ManuallyHidden", 0);
     } else {
@@ -25361,8 +25396,8 @@ DWORD WINAPI RenderThreadProc(void*) {
     SpringValue heightSpring;
     SpringValue nudgeSpring;
     SpringValue volumeBarSpring;
-    widthSpring.Reset((g_settings.autoHideIdleSeconds == -1 ? 0.0f : 120.0f) * g_settings.sizeScale);
-    heightSpring.Reset((g_settings.autoHideIdleSeconds == -1 ? 0.0f : 36.0f) * g_settings.sizeScale);
+    widthSpring.Reset((GetSettingsCopy().autoHideIdleSeconds == -1 ? 0.0f : 120.0f) * GetSettingsCopy().sizeScale);
+    heightSpring.Reset((GetSettingsCopy().autoHideIdleSeconds == -1 ? 0.0f : 36.0f) * GetSettingsCopy().sizeScale);
     nudgeSpring.Reset(0.0f);
 
     IslandKind previousPrimary = IslandKind::Idle;
@@ -25392,6 +25427,10 @@ DWORD WINAPI RenderThreadProc(void*) {
             DispatchMessageW(&message);
         }
 
+        const Settings frameSettings = GetSettingsCopy();
+        if (!g_personalClipboard.empty() && (!frameSettings.personalClipboard || NowSeconds()-g_personalClipboardLastCapture>=1800)) {
+            g_personalClipboard.clear(); g_layoutDirty=true;
+        }
         BindVolumeEndpoint();
 
         bool justUnhidden = false;
@@ -25438,7 +25477,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         }
 
         if (g_autoHiddenParked.load()) {
-            if (g_settings.autoHideIdleSeconds == 0 && !parkedForFullscreen) {
+            if (frameSettings.autoHideIdleSeconds == 0 && !parkedForFullscreen) {
                 g_autoHiddenParked = false;
             } else {
                 previousFrame = std::chrono::steady_clock::now();
@@ -25447,7 +25486,7 @@ DWORD WINAPI RenderThreadProc(void*) {
                 if (parkedForFullscreen) {
                     MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, 1500, QS_ALLINPUT);
                     const bool stillFullscreen =
-                        g_settings.autoHideFullscreen && IsForegroundFullscreen(hwnd);
+                        frameSettings.autoHideFullscreen && IsForegroundFullscreen(hwnd);
                     g_isFullscreen.store(stillFullscreen, std::memory_order_relaxed);
                     if (!stillFullscreen) {
                         g_fullscreenOverrideVisible = false;
@@ -25569,25 +25608,25 @@ DWORD WINAPI RenderThreadProc(void*) {
         // Quick Lookup: hand keyboard focus back once the panel has timed out or the
         // module was switched off in settings.
         if (g_lookupUi.open &&
-            (!g_settings.quickLookup || !snapshot.lookup.active || now >= snapshot.lookup.expiresAt)) {
+            (!frameSettings.quickLookup || !snapshot.lookup.active || now >= snapshot.lookup.expiresAt)) {
             CloseLookupPanel(hwnd);
         }
 
-        const std::vector<IslandKind> kinds = ChooseActivities(snapshot, g_settings, now);
+        const std::vector<IslandKind> kinds = ChooseActivities(snapshot, frameSettings, now);
         g_lyricsTabAvailable.store(
-            g_settings.lyrics && g_settings.media && snapshot.media.available && !MediaExpandBlocked(snapshot.media),
+            frameSettings.lyrics && frameSettings.media && snapshot.media.available && !MediaExpandBlocked(snapshot.media),
             std::memory_order_relaxed);
-        Activity primary = ActivityForKind(kinds[0], g_settings, snapshot);
+        Activity primary = ActivityForKind(kinds[0], frameSettings, snapshot);
         std::optional<Activity> secondary;
         if (kinds.size() >= 2) {
-            secondary = ActivityForKind(kinds[1], g_settings, snapshot);
+            secondary = ActivityForKind(kinds[1], frameSettings, snapshot);
         }
 
         const bool pinned = g_pinnedExpanded.load();
 
         if (primary.kind != previousPrimary) {
             if (primary.kind != IslandKind::Idle &&
-                !(g_settings.stripMode && primary.kind == IslandKind::Media)) {
+                !(frameSettings.stripMode && primary.kind == IslandKind::Media)) {
                 nudgeSpring.value = -6.0f;
                 nudgeSpring.velocity = 0.0f;
                 nudgeSpring.target = 0.0f;
@@ -25601,9 +25640,9 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         // Pill rectangle in screen space, from the same layout Render() uses. The window
         // is a big fixed stage now, so its own rect says nothing about where the pill is.
-        const bool flushTopNow = g_settings.notchStyle || g_settings.borderMergedMode;
+        const bool flushTopNow = frameSettings.notchStyle || frameSettings.borderMergedMode;
         const StageLayout hoverStage =
-            ComputeStageLayout(g_settings, widthSpring.value, heightSpring.value);
+            ComputeStageLayout(frameSettings, widthSpring.value, heightSpring.value);
         const float hoverTop = hoverStage.pillTop +
             (flushTopNow ? std::max(0.0f, nudgeSpring.value) : nudgeSpring.value);
         RECT pillRect = {
@@ -25616,22 +25655,22 @@ DWORD WINAPI RenderThreadProc(void*) {
         bool hover = false;
         if (widthSpring.value > 1.0f && heightSpring.value > 1.0f) {
             RECT hoverRect = pillRect;
-            if (g_settings.stripMode) {
+            if (frameSettings.stripMode) {
                 // Padding follows the chosen sensitivity while the island is still strip-sized,
                 // and eases back to the Medium margin as it opens so it can't flicker shut mid-expand.
-                const float stripH = StripModeLayout::kHeight * g_settings.sizeScale;
-                const float openH = MediaLayout::kExpandedHeight * g_settings.sizeScale;
+                const float stripH = StripModeLayout::kHeight * frameSettings.sizeScale;
+                const float openH = MediaLayout::kExpandedHeight * frameSettings.sizeScale;
                 const float openT = Clamp((heightSpring.value - stripH) / std::max(1.0f, openH - stripH), 0.0f, 1.0f);
-                const float padMul = StripModeLayout::HoverPadScale(g_settings.stripSensitivity) * (1.0f - openT) + openT;
-                const int padX = static_cast<int>(std::lround(StripModeLayout::kHoverPadX * g_settings.sizeScale * padMul));
-                const int padY = static_cast<int>(std::lround(StripModeLayout::kHoverPadY * g_settings.sizeScale * padMul));
+                const float padMul = StripModeLayout::HoverPadScale(frameSettings.stripSensitivity) * (1.0f - openT) + openT;
+                const int padX = static_cast<int>(std::lround(StripModeLayout::kHoverPadX * frameSettings.sizeScale * padMul));
+                const int padY = static_cast<int>(std::lround(StripModeLayout::kHoverPadY * frameSettings.sizeScale * padMul));
                 hoverRect.left -= padX;
                 hoverRect.right += padX;
                 hoverRect.top -= padY;
                 hoverRect.bottom += padY;
             }
             hover = PtInRect(&hoverRect, cursor) != FALSE;
-        } else if (g_settings.unhideOnHover) {
+        } else if (frameSettings.unhideOnHover) {
             RECT dockRect = GetIslandDockRect();
             hover = PtInRect(&dockRect, cursor) != FALSE;
         }
@@ -25664,7 +25703,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         // *title* change is transient now, so the pill behaves like the clipboard
         // and battery alerts -- it surfaces, then hides again while playback
         // continues in the background.
-        const bool recentTrackChange = g_settings.mediaAutoExpand &&
+        const bool recentTrackChange = frameSettings.mediaAutoExpand &&
                                        !MediaExpandBlocked(snapshot.media) &&
                                        primary.kind == IslandKind::Media &&
                                        snapshot.media.playing &&
@@ -25685,28 +25724,28 @@ DWORD WINAPI RenderThreadProc(void*) {
                                  recentTrackChange);
 
         const bool unhideGraceActive = (now < g_hotkeyUnhideUntil.load());
-        const bool hoverUnhides = g_settings.unhideOnHover && hover;
+        const bool hoverUnhides = frameSettings.unhideOnHover && hover;
 
         bool currentlyHidden = false;
         if (!unhideGraceActive) {
-            if (g_settings.autoHideIdleSeconds == -1 && !isTransientAlert && !pinned) {
+            if (frameSettings.autoHideIdleSeconds == -1 && !isTransientAlert && !pinned) {
                 currentlyHidden = true;
-            } else if (g_settings.autoHideIdleSeconds > 0) {
-                currentlyHidden = (now - lastInteractionTime > g_settings.autoHideIdleSeconds);
+            } else if (frameSettings.autoHideIdleSeconds > 0) {
+                currentlyHidden = (now - lastInteractionTime > frameSettings.autoHideIdleSeconds);
             }
         }
 
         const bool browserPassThrough=hover && !pinned && !pageGrace && !g_clickExpanded.load() &&
-            heightSpring.value < 85.0f*g_settings.sizeScale && primary.kind==IslandKind::Idle &&
-            !g_islandDragging && !g_lookupUi.open && !g_trayDragOver.load() && PersonalBrowserTabs(cursor,g_settings.personalBrowser);
-        bool isHoverExpanded = PersonalShouldExpand(browserPassThrough,pageGrace,hover,g_settings.expandOnHover,g_clickExpanded.load());
+            heightSpring.value < 85.0f*frameSettings.sizeScale && primary.kind==IslandKind::Idle &&
+            !g_islandDragging && !g_lookupUi.open && !g_trayDragOver.load() && PersonalBrowserTabs(cursor,frameSettings.personalBrowser);
+        bool isHoverExpanded = PersonalShouldExpand(browserPassThrough,pageGrace,hover,frameSettings.expandOnHover,g_clickExpanded.load());
         const bool gameMetricsPresent = primary.kind == IslandKind::Idle &&
-            (g_settings.gameOverlay || g_gameOverlayPinned.load());
+            (frameSettings.gameOverlay || g_gameOverlayPinned.load());
         if (gameMetricsPresent) {
             isHoverExpanded = false;
         }
 
-        if (currentlyHidden && !g_settings.unhideOnHover) {
+        if (currentlyHidden && !frameSettings.unhideOnHover) {
             isHoverExpanded = false;
         } else if (isHoverExpanded || hoverUnhides || pinned || isTransientAlert || unhideGraceActive) {
             lastInteractionTime = now;
@@ -25714,13 +25753,13 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         bool isHidden = false;
         if (!unhideGraceActive) {
-            if (g_settings.autoHideIdleSeconds == -1 && !isTransientAlert && !isHoverExpanded && !hoverUnhides && !pinned) {
+            if (frameSettings.autoHideIdleSeconds == -1 && !isTransientAlert && !isHoverExpanded && !hoverUnhides && !pinned) {
                 isHidden = true;
-            } else if (g_settings.autoHideIdleSeconds > 0) {
+            } else if (frameSettings.autoHideIdleSeconds > 0) {
                 if (hoverUnhides) {
                     isHidden = false;
                 } else {
-                    isHidden = (now - lastInteractionTime > g_settings.autoHideIdleSeconds);
+                    isHidden = (now - lastInteractionTime > frameSettings.autoHideIdleSeconds);
                 }
             }
         }
@@ -25728,7 +25767,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         static bool isFullscreen = false;
         static double lastFullscreenCheck = -1.0;  // -1.0 guarantees the very first iteration checks
         if (now - lastFullscreenCheck > 0.5) {
-            const bool newFullscreen = g_settings.autoHideFullscreen && IsForegroundFullscreen(hwnd);
+            const bool newFullscreen = frameSettings.autoHideFullscreen && IsForegroundFullscreen(hwnd);
             if (isFullscreen && !newFullscreen) {
                 // Fullscreen ended — re-arm so the next fullscreen session
                 // hides again even if the hotkey was used to reveal the
@@ -25750,12 +25789,12 @@ DWORD WINAPI RenderThreadProc(void*) {
             lastTopmostCheck = now;
         }
 
-        const bool micIndicatorActive = snapshot.system.micActive && g_settings.privacyDots && g_settings.privacyDotsMic;
-        const bool camIndicatorActive = snapshot.system.cameraActive && g_settings.privacyDots && g_settings.privacyDotsCam;
+        const bool micIndicatorActive = snapshot.system.micActive && frameSettings.privacyDots && frameSettings.privacyDotsMic;
+        const bool camIndicatorActive = snapshot.system.cameraActive && frameSettings.privacyDots && frameSettings.privacyDotsCam;
         const bool privacyActive = micIndicatorActive || camIndicatorActive;
 
         // Strip mode: rest as a thin strip unless something needs the full island.
-        const bool stripActive = g_settings.stripMode && !hover && !pinned && !isTransientAlert &&
+        const bool stripActive = frameSettings.stripMode && !hover && !pinned && !isTransientAlert &&
                                  !privacyActive && !snapshot.timer.justFinished;
 
         // Whether any surface that actually draws CPU / RAM / disk / GPU / network
@@ -25766,21 +25805,21 @@ DWORD WINAPI RenderThreadProc(void*) {
         // Hoisted out of the poll block below because two decisions need it: whether
         // to sample the expensive GPU and network counters at all, and whether a
         // change in those numbers is worth repainting for.
-        const int metricTabIdx = NormalizedTabIndex(g_settings);
-        const bool onHardwareMonitorTab = (metricTabIdx == HardwareMonitorTabIndex(g_settings) || metricTabIdx == PersonalTabStart(g_settings));
+        const int metricTabIdx = NormalizedTabIndex(frameSettings);
+        const bool onHardwareMonitorTab = (metricTabIdx == HardwareMonitorTabIndex(frameSettings) || metricTabIdx == PersonalTabStart(frameSettings));
         const bool hwMonitorVisible = (primary.kind == IslandKind::Idle || primary.kind == IslandKind::Media) &&
             !isFullscreen && !gameMetricsPresent && (pinned || isHoverExpanded) && onHardwareMonitorTab;
         const bool gameOverlayVisible = gameMetricsPresent && !isFullscreen && !stripActive;
-        const bool personalSummaryVisible=(primary.kind==IslandKind::Idle || primary.kind==IslandKind::Media) && !isFullscreen && !gameMetricsPresent && (pinned || isHoverExpanded) && (metricTabIdx==PersonalTabStart(g_settings)+3 || metricTabIdx==ActiveTabCount(g_settings)-1);
+        const bool personalSummaryVisible=(primary.kind==IslandKind::Idle || primary.kind==IslandKind::Media) && !isFullscreen && !gameMetricsPresent && (pinned || isHoverExpanded) && (metricTabIdx==PersonalTabStart(frameSettings)+3 || metricTabIdx==ActiveTabCount(frameSettings)-1);
         const bool systemMetricsVisible = hwMonitorVisible || gameOverlayVisible || personalSummaryVisible;
 
-        if (g_settings.brightness && !pollBusy && now >= nextBrightnessPoll) {
+        if (frameSettings.brightness && !pollBusy && now >= nextBrightnessPoll) {
             UpdateBrightnessSnapshot();
             nextBrightnessPoll = now + 0.25;
         }
 
         if (!pollBusy && !stripActive && now >= nextSystemPoll) {
-            const bool needGpuStats = gameOverlayVisible || (hwMonitorVisible && metricTabIdx==HardwareMonitorTabIndex(g_settings));
+            const bool needGpuStats = gameOverlayVisible || (hwMonitorVisible && metricTabIdx==HardwareMonitorTabIndex(frameSettings));
             const bool needNetStats = hwMonitorVisible;
 
             UpdateSystemSnapshot(needGpuStats, needNetStats);
@@ -25792,8 +25831,8 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         if (primary.kind == IslandKind::Idle) {
             if (!isFullscreen && (pinned || isHoverExpanded)) {
-                primary.width = MediaLayout::kExpandedWidth * g_settings.sizeScale;
-                primary.height = MediaLayout::kExpandedHeight * g_settings.sizeScale;
+                primary.width = MediaLayout::kExpandedWidth * frameSettings.sizeScale;
+                primary.height = MediaLayout::kExpandedHeight * frameSettings.sizeScale;
             } else if (primary.width > 0.0f) {
                 // Collapsed: size the strip to the text it will actually render
                 // (windhawk-mods#5086). ActivityForKind's 96/170px was wrong both
@@ -25801,42 +25840,42 @@ DWORD WINAPI RenderThreadProc(void*) {
                 // "10:41:32 PM" at larger Text size.
                 // The > 0 guard preserves ActivityForKind's fully-hidden case.
                 primary.width =
-                    renderer.MeasureIdleStrip(snapshot, g_settings, now).totalWidth *
-                    g_settings.sizeScale;
+                    renderer.MeasureIdleStrip(snapshot, frameSettings, now).totalWidth *
+                    frameSettings.sizeScale;
             }
         }
         if (!isFullscreen && primary.kind == IslandKind::Idle &&
-            (g_settings.gameOverlay || g_gameOverlayPinned.load())) {
+            (frameSettings.gameOverlay || g_gameOverlayPinned.load())) {
             // Width follows the metrics actually enabled (#25) so switching some
             // off shrinks the strip instead of leaving empty space, and compact
             // mode narrows it enough to sit neatly in the taskbar area. Both the
             // size and the painting come from GameOverlayLayout, so the strip
             // cannot end up sized for a card width DrawGameOverlay no longer uses.
-            const int metricCount = (g_settings.gameOverlayShowCpu ? 1 : 0) +
-                                    (g_settings.gameOverlayShowRam ? 1 : 0) +
-                                    (g_settings.gameOverlayShowGpu ? 1 : 0) +
-                                    (g_settings.gameOverlayShowDisk ? 1 : 0);
+            const int metricCount = (frameSettings.gameOverlayShowCpu ? 1 : 0) +
+                                    (frameSettings.gameOverlayShowRam ? 1 : 0) +
+                                    (frameSettings.gameOverlayShowGpu ? 1 : 0) +
+                                    (frameSettings.gameOverlayShowDisk ? 1 : 0);
 
-            const bool compact = g_settings.gameOverlayCompact;
-            primary.width = GameOverlayLayout::Width(compact, g_settings.gameOverlayShowFps,
-                                                     metricCount) * g_settings.sizeScale;
-            primary.height = GameOverlayLayout::For(compact).height * g_settings.sizeScale;
+            const bool compact = frameSettings.gameOverlayCompact;
+            primary.width = GameOverlayLayout::Width(compact, frameSettings.gameOverlayShowFps,
+                                                     metricCount) * frameSettings.sizeScale;
+            primary.height = GameOverlayLayout::For(compact).height * frameSettings.sizeScale;
         }
         if (primary.kind == IslandKind::Media) {
             if (!isFullscreen && (isHoverExpanded || pinned || recentTrackChange)) {
-                primary.width = MediaLayout::kExpandedWidth * g_settings.sizeScale;
-                primary.height = MediaLayout::kExpandedHeight * g_settings.sizeScale;
+                primary.width = MediaLayout::kExpandedWidth * frameSettings.sizeScale;
+                primary.height = MediaLayout::kExpandedHeight * frameSettings.sizeScale;
                 // (Immersive lyrics: the island keeps its normal 380px width.)
             } else {
                 // Optional clock section on the left of the collapsed pill.
-                const float clockSection = g_settings.mediaPillClock
-                    ? renderer.MeasureMediaPill(snapshot, g_settings).sectionWidth
+                const float clockSection = frameSettings.mediaPillClock
+                    ? renderer.MeasureMediaPill(snapshot, frameSettings).sectionWidth
                     : 0.0f;
-                if (CollapsedLyricsActive(snapshot, g_settings)) {
+                if (CollapsedLyricsActive(snapshot, frameSettings)) {
                     // Collapsed but carrying lyrics: wider pill, same height.
-                    primary.width = (kCollapsedLyricsWidth + clockSection) * g_settings.sizeScale;
-                } else if (g_settings.mediaPillClock) {
-                    primary.width = (MediaPillLayout::kBaseWidth + clockSection) * g_settings.sizeScale;
+                    primary.width = (kCollapsedLyricsWidth + clockSection) * frameSettings.sizeScale;
+                } else if (frameSettings.mediaPillClock) {
+                    primary.width = (MediaPillLayout::kBaseWidth + clockSection) * frameSettings.sizeScale;
                 }
             }
         }
@@ -25856,8 +25895,8 @@ DWORD WINAPI RenderThreadProc(void*) {
         }
 
         if (stripActive && primary.width > 0.0f) {
-            primary.width = StripModeLayout::kWidth * g_settings.sizeScale;
-            primary.height = StripModeLayout::kHeight * g_settings.sizeScale;
+            primary.width = StripModeLayout::kWidth * frameSettings.sizeScale;
+            primary.height = StripModeLayout::kHeight * frameSettings.sizeScale;
             secondary.reset();
         }
 
@@ -25870,7 +25909,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         }
 
         const bool mediaWaveformVisible =
-            g_settings.media && snapshot.media.playing && !stripActive &&
+            frameSettings.media && snapshot.media.playing && !stripActive &&
             ((primary.kind == IslandKind::Media && primary.width > 1.0f && primary.height > 1.0f) ||
              (secondary && secondary->kind == IslandKind::Media && secondary->width > 1.0f && secondary->height > 1.0f));
         g_audioCaptureNeeded.store(mediaWaveformVisible, std::memory_order_relaxed);
@@ -25878,7 +25917,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         float targetWidth = primary.width;
         float targetHeight = primary.height;
         if (secondary) {
-            targetWidth = primary.width + secondary->width + 12.0f * g_settings.sizeScale;
+            targetWidth = primary.width + secondary->width + 12.0f * frameSettings.sizeScale;
             targetHeight = std::max(primary.height, secondary->height);
         }
 
@@ -25898,18 +25937,18 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         float styleStiffnessMult = 1.0f;
         float styleDampingMult = 1.0f;
-        if (g_settings.animationStyle == AnimationStyle::Smooth) {
+        if (frameSettings.animationStyle == AnimationStyle::Smooth) {
             styleStiffnessMult = 1.0f;
             styleDampingMult = 1.35f; // Critically damped, no bounciness
-        } else if (g_settings.animationStyle == AnimationStyle::Bouncy) {
+        } else if (frameSettings.animationStyle == AnimationStyle::Bouncy) {
             styleStiffnessMult = 1.1f;
             styleDampingMult = 0.70f; // Underdamped, lively elasticity
-        } else if (g_settings.animationStyle == AnimationStyle::Snappy) {
+        } else if (frameSettings.animationStyle == AnimationStyle::Snappy) {
             styleStiffnessMult = 1.5f;
             styleDampingMult = 1.25f; // High stiffness and quick settle
         }
 
-        const float speed = g_settings.animationSpeed;
+        const float speed = frameSettings.animationSpeed;
         float widthStiffness = 280.0f * styleStiffnessMult;
         float widthDamping = 24.0f * styleDampingMult;
         if (targetWidth > widthSpring.value) {
@@ -26084,7 +26123,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             return kind == IslandKind::Device || kind == IslandKind::Bluetooth ||
                    kind == IslandKind::DoNotDisturb;
         };
-        const bool countdownBarsOn = g_settings.statusCountdownProgress;
+        const bool countdownBarsOn = frameSettings.statusCountdownProgress;
 
         const bool songIdAnimating = primary.kind == IslandKind::SongId;
         const bool continuousAnimation =
@@ -26105,7 +26144,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         static SYSTEMTIME prevTime = {};
         const bool clockOnScreen = !stripActive &&
             (primary.kind == IslandKind::Idle || personalSummaryVisible ||
-             (primary.kind == IslandKind::Media && g_settings.mediaPillClock));
+             (primary.kind == IslandKind::Media && frameSettings.mediaPillClock));
         if (clockOnScreen && !isHidden) {
             SYSTEMTIME local = {};
             GetLocalTime(&local);
@@ -26136,7 +26175,7 @@ DWORD WINAPI RenderThreadProc(void*) {
                                (secondary && secondary->kind == IslandKind::Timer);
         if (timerShown && !stripActive && snapshot.timer.running) {
             shownSecond = static_cast<int>(std::ceil(snapshot.timer.endsAt - now));
-        } else if (clockOnScreen && g_settings.showSeconds && !isHidden) {
+        } else if (clockOnScreen && frameSettings.showSeconds && !isHidden) {
             SYSTEMTIME st = {};
             GetLocalTime(&st);
             shownSecond = st.wSecond;
@@ -26229,7 +26268,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             prevCtrlHoverCT = ctrlHoverCT;
         }
 
-        if ((pinned || isHoverExpanded) && metricTabIdx==PersonalTabStart(g_settings)+2 && g_personalWatchRunning) {
+        if ((pinned || isHoverExpanded) && metricTabIdx==PersonalTabStart(frameSettings)+2 && g_personalWatchRunning) {
             static int lastWatchSecond=-1;
             int watchSecond=static_cast<int>(g_personalWatchElapsed+now-g_personalWatchStart);
             if (watchSecond!=lastWatchSecond) { needsRender=true; lastWatchSecond=watchSecond; }
@@ -26273,7 +26312,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             continue;
         }
 
-        int targetFps = g_settings.targetFps;
+        int targetFps = frameSettings.targetFps;
         if (targetFps <= 0) {
             static int s_cachedRate = 60;
             static double s_rateCheckedAt = -1e9;
@@ -26334,7 +26373,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             // frame rate. A settled strip only needs to notice the cursor, so ~20Hz.
             WaitForSingleObject(g_stopEvent, (stripActive && !springsAnimating) ? 50 : 16);
             nextFrameTarget = std::chrono::steady_clock::now();
-        } else if (springsAnimating && g_settings.targetFps <= 0 && SUCCEEDED(DwmFlush())) {
+        } else if (springsAnimating && frameSettings.targetFps <= 0 && SUCCEEDED(DwmFlush())) {
             // Auto FPS while the island is resizing: block until DWM's next
             // composition so every frame lands exactly on a vsync. A timer drifts
             // against the display's refresh and produces judder even at high fps.
@@ -26455,6 +26494,7 @@ bool StartThreads() {
     }
 
     g_running = true;
+    { std::lock_guard lock(g_backgroundMutex); g_backgroundAccepting=true; }
     g_renderThread = CreateThread(nullptr, 0, RenderThreadProc, nullptr, 0, nullptr);
     if (!g_renderThread) {
         return false;
@@ -26477,6 +26517,11 @@ bool StartThreads() {
 }
 
 void StopThreads() {
+    g_running=false;
+    g_songIdCancel=true;
+    std::vector<HANDLE> background;
+    { std::lock_guard lock(g_backgroundMutex); g_backgroundAccepting=false; background.swap(g_backgroundHandles); }
+    if (g_stopEvent) SetEvent(g_stopEvent);
     UnsubscribeDndNotification();
     if (g_keyboardThreadId != 0) {
         PostThreadMessageW(g_keyboardThreadId, WM_QUIT, 0, 0);
@@ -26489,12 +26534,23 @@ void StopThreads() {
     }
 
     HANDLE handles[] = {g_renderThread, g_personalSensorThread, g_mediaThread, g_audioThread, g_weatherThread, g_lyricsThread, g_notificationThread, g_keyboardThread, g_mouseThread, g_bluetoothThread};
-    for (HANDLE handle : handles) {
-        if (handle) {
-            WaitForSingleObject(handle, 3000);
-            CloseHandle(handle);
+    // This callback runs exclusively in the dedicated Windhawk tool process.
+    // Do not release shared resources while any worker is still executing.
+    const ULONGLONG deadline=GetTickCount64()+30000;
+    auto finish=[&](HANDLE handle) {
+        if (!handle) return;
+        const ULONGLONG now=GetTickCount64();
+        DWORD result=WaitForSingleObject(handle, now<deadline?static_cast<DWORD>(deadline-now):0);
+        if (result!=WAIT_OBJECT_0) {
+            Wh_Log(L"Worker shutdown exceeded deadline; terminating dedicated island process");
+            TerminateProcess(GetCurrentProcess(),1);
+            // If termination unexpectedly fails, never unload live code.
+            while (WaitForSingleObject(handle,1000)!=WAIT_OBJECT_0) {}
         }
-    }
+        CloseHandle(handle);
+    };
+    for (HANDLE handle:background) finish(handle);
+    for (HANDLE handle:handles) finish(handle);
 
     g_renderThread = nullptr;
     g_mediaThread = nullptr;
