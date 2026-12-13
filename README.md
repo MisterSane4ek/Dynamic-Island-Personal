@@ -2,9 +2,9 @@
 
 An unofficial personal edition of [Dynamic Island for Windows](https://github.com/devcode90/Dynamic-Island-for-Windows) by Himanshu and upstream contributors. Native Direct2D desktop overlay for Windhawk.
 
-**Development preview — 2.1.0 Beta 4.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+**Development preview — 2.1.0 Beta 6.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
 
-## Beta 4 controls
+## Beta 6 controls
 
 - **Navigation:** five permanent sections when weather and hardware modules are enabled, plus Media when active. Scroll or click the original pagination dots. The last section/subview is remembered on collapse and across restarts. If a selected module is temporarily unavailable the clock is shown without discarding the saved selection.
 - **Clock:** click Calendar; click the return button inside the calendar date card. System opens Network / Disks from its header; Tools opens File Tray. The File Tray and Lyrics headings return to their parent views. Right-click > Pages gives direct access to every subview.
@@ -13,7 +13,7 @@ An unofficial personal edition of [Dynamic Island for Windows](https://github.co
 - **Clock source:** Windows time is the default; optionally use the weather location's UTC offset, when a fresh forecast provides it. If unavailable, the clock falls back to Windows time. No Windows GPS/location API or automatic Windows timezone changes are included.
 - Island-only notification mute, palette, and hide confirmation from Beta 3 are retained. Windows/Telegram notifications outside the island require their own settings.
 
-## Personal edition additions
+## Quick Settings (Beta 6)\n\nThe Quick Settings dashboard is a native C++ page inside the island. It opens Windows Ethernet, Bluetooth and display settings; launches HAPP when `happ.exe` is registered (otherwise opens Windows VPN settings); toggles the Windows light/dark theme; provides a click-to-set master-volume control; and offers Lock, Sleep, Restart and Shut down actions. Restart and shutdown require explicit confirmation. VPN status is a heuristic adapter/proxy indicator, not proof that traffic is protected.\n\n## Personal edition additions
 
 - Draggable island (Alt + left mouse button), saved position and reset.
 - Aggregate disk usage, individual drives, network and heuristic VPN/proxy indicators.
