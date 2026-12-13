@@ -1,3 +1,14 @@
+## 2.1.0-beta.6
+
+- Added a native Quick Settings dashboard to the C++ / Windhawk island.
+- Added shortcuts to Ethernet, Bluetooth, Windows display and VPN settings.
+- Added HAPP launch attempt with a safe fallback to Windows VPN settings.
+- Added Windows light/dark theme switching.
+- Added a click-to-set master-volume control.
+- Added Lock, Sleep, Restart and Shut down actions; restart and shutdown require confirmation.
+- Reused existing CPU/RAM/network/VPN-proxy snapshots; no duplicate monitoring worker was added.
+- Windows compilation and runtime validation pending.
+
 ## 2.1.0-beta.5
 
 - Centralized native popup tracking, explicit close and shutdown cancellation.
