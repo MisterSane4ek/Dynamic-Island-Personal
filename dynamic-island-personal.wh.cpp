@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              dynamic-island-personal
 // @name            Dynamic Island for Windows (Personal)
-// @description     Personal edition: dashboard, media, network, forecast, disks, quick tools, and existing Dynamic Island activities.
-// @version         2.1.0-beta.5
+// @description     Personal edition: dashboard, Quick Settings, media, network, forecast, disks, quick tools, and existing Dynamic Island activities.
+// @version         2.1.0-beta.6
 // @author          Himanshu
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
@@ -14,7 +14,7 @@
 /*
 # Dynamic Island Personal
 
-Beta 4: remembered section, five permanent sections (Media appears when active), standalone Gaming center with clickable metrics, combined weather forecast with manual city/IP selection and optional city clock. Calendar, network/disks, lyrics and File Tray are nested views. Windows location access is not implemented; use a fixed city to avoid VPN geolocation errors.
+Beta 6: adds a native Quick Settings dashboard for Ethernet, Bluetooth, VPN/HAPP launch, Windows theme, brightness settings, volume control, power actions and hardware shortcuts. Existing dashboards and modules remain intact.
 
 An unofficial personal edition of [Dynamic Island for Windows](https://github.com/devcode90/Dynamic-Island-for-Windows) by Himanshu and upstream contributors. Native Direct2D desktop overlay for Windhawk.
 
@@ -1903,6 +1903,7 @@ template<class F> bool StartBackground(F&& fn) {
 
 // Stable section IDs, not volatile pagination positions.
 std::atomic<int> g_personalSection{3};
+std::atomic<bool> g_windowsDarkMode{false};
 std::atomic<int> g_personalClockPage{3}, g_personalSystemPage{2}, g_personalMediaPage{12}, g_personalToolsPage{8};
 std::atomic<bool> g_personalMediaContext{false};
 std::atomic<bool> g_personalCityClock{false};
@@ -2185,12 +2186,13 @@ int PersonalGroup(int page) {
         case 2: case 6: case 10: return 2;
         case 5: case 12: return 12;
         case 11: return 11;
+        case 13: return 13;
         case 4: case 8: return 8;
         default: return 3;
     }
 }
 struct PersonalTabList {
-    std::array<int,6> values{};
+    std::array<int,7> values{};
     size_t count=0;
     void push_back(int v) { if(count<values.size()) values[count++]=v; }
     size_t size() const { return count; }
@@ -2202,6 +2204,7 @@ PersonalTabList PersonalActiveTabs(const Settings& settings, bool mediaContext) 
     PersonalTabList tabs; tabs.push_back(g_personalClockPage.load());
     if(settings.weather) tabs.push_back(7);
     if(settings.hardwareMonitorModule) tabs.push_back(g_personalSystemPage.load());
+    tabs.push_back(13);  // Quick Settings
     if(mediaContext && settings.media) {
         const bool lyricsAvailable=settings.lyrics && g_lyricsTabAvailable.load();
         tabs.push_back(lyricsAvailable && g_personalMediaPage.load()==5?5:12);
@@ -3201,8 +3204,56 @@ UINT ParseHotkeyKeyName(std::wstring text, UINT fallback) {
     return fallback;
 }
 
+
+bool ReadWindowsDarkMode() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD value = 1, type = 0, size = sizeof(value);
+    const LONG status = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type,
+                                         reinterpret_cast<LPBYTE>(&value), &size);
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(value) && value == 0;
+}
+
+void SetWindowsDarkMode(bool dark) {
+    HKEY key = nullptr;
+    const LONG opened = RegCreateKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+    if (opened != ERROR_SUCCESS) {
+        Wh_Log(L"Quick Settings: cannot open Windows theme settings (error %ld).", opened);
+        return;
+    }
+    const DWORD lightValue = dark ? 0u : 1u;
+    const LONG apps = RegSetValueExW(key, L"AppsUseLightTheme", 0, REG_DWORD,
+                                     reinterpret_cast<const BYTE*>(&lightValue), sizeof(lightValue));
+    const LONG system = RegSetValueExW(key, L"SystemUsesLightTheme", 0, REG_DWORD,
+                                       reinterpret_cast<const BYTE*>(&lightValue), sizeof(lightValue));
+    RegCloseKey(key);
+    if (apps != ERROR_SUCCESS || system != ERROR_SUCCESS) {
+        Wh_Log(L"Quick Settings: Windows theme update failed (apps=%ld, system=%ld).", apps, system);
+        return;
+    }
+    g_windowsDarkMode.store(dark, std::memory_order_relaxed);
+    DWORD_PTR ignored = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+        reinterpret_cast<LPARAM>(L"ImmersiveColorSet"), SMTO_ABORTIFHUNG, 2000, &ignored);
+    SendMessageTimeoutW(HWND_BROADCAST, WM_THEMECHANGED, 0, 0,
+        SMTO_ABORTIFHUNG, 2000, &ignored);
+    g_layoutDirty = true;
+}
+
+void ToggleWindowsDarkMode() {
+    SetWindowsDarkMode(!g_windowsDarkMode.load(std::memory_order_relaxed));
+}
+
 void LoadSettings() {
     Settings next;
+    g_windowsDarkMode.store(ReadWindowsDarkMode(), std::memory_order_relaxed);
     next.personalClipboard = Wh_GetIntValue(L"PersonalClipboardConsent", Wh_GetIntSetting(L"Personal.ClipboardHistory")) != 0;
     next.personalMediaMarquee = Wh_GetIntSetting(L"Personal.MediaMarquee") != 0;
     next.personalToolsHotkey = Wh_GetIntSetting(L"Personal.ToolsHotkey") != 0;
@@ -12514,6 +12565,110 @@ void ToggleEndpointMute() {
     }
 }
 
+
+void SetEndpointVolumePercent(int percent) {
+    percent = ClampInt(percent, 0, 100);
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDevice> device;
+    ComPtr<IAudioEndpointVolume> volume;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                  CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    if (SUCCEEDED(hr)) hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    if (SUCCEEDED(hr)) hr = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                              reinterpret_cast<void**>(volume.GetAddressOf()));
+    if (SUCCEEDED(hr)) {
+        volume->SetMasterVolumeLevelScalar(static_cast<float>(percent) / 100.0f, nullptr);
+        volume->SetMute(FALSE, nullptr);
+        {
+            std::lock_guard lock(g_stateMutex);
+            g_state.system.volumePercent = percent;
+            g_state.system.volumeMuted = false;
+            g_state.muted = false;
+        }
+        g_layoutDirty = true;
+    } else {
+        Wh_Log(L"Quick Settings: could not set the default audio endpoint volume (HRESULT 0x%08X).",
+               static_cast<unsigned>(hr));
+    }
+}
+
+void OpenHappOrVpnSettings() {
+    HINSTANCE result = ShellExecuteW(nullptr, L"open", L"happ.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(result) <= 32) {
+        ShellExecuteW(nullptr, L"open", L"ms-settings:network-vpn", nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+bool EnableShutdownPrivilegeForCurrentProcess() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_PRIVILEGES privileges{};
+    privileges.PrivilegeCount = 1;
+    const bool lookedUp = LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &privileges.Privileges[0].Luid) != FALSE;
+    if (!lookedUp) {
+        CloseHandle(token);
+        return false;
+    }
+    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    SetLastError(ERROR_SUCCESS);
+    const BOOL adjusted = AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges), nullptr, nullptr);
+    const DWORD error = GetLastError();
+    CloseHandle(token);
+    return adjusted && error == ERROR_SUCCESS;
+}
+
+void ShowQuickSettingsPowerMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 7401, PersonalLabel(L"Lock", L"Заблокировать"));
+    AppendMenuW(menu, MF_STRING, 7402, PersonalLabel(L"Sleep", L"Спящий режим"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 7403, PersonalLabel(L"Restart", L"Перезагрузка"));
+    AppendMenuW(menu, MF_STRING, 7404, PersonalLabel(L"Shut down", L"Выключение"));
+    POINT point{};
+    GetCursorPos(&point);
+    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                        point.x, point.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+
+    if (command == 7401) {
+        LockWorkStation();
+    } else if (command == 7402) {
+        if (MessageBoxW(hwnd, PersonalLabel(L"Put this PC to sleep?", L"Перевести компьютер в спящий режим?"),
+                        L"Dynamic Island", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            HMODULE power = LoadLibraryW(L"powrprof.dll");
+            if (power) {
+                using SetSuspendStateFn = BOOLEAN (WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+                auto setSuspendState = reinterpret_cast<SetSuspendStateFn>(
+                    GetProcAddress(power, "SetSuspendState"));
+                if (setSuspendState) setSuspendState(FALSE, FALSE, FALSE);
+                FreeLibrary(power);
+            }
+        }
+    } else if (command == 7403 || command == 7404) {
+        const bool restart = command == 7403;
+        const wchar_t* prompt = restart
+            ? PersonalLabel(L"Restart Windows now?", L"Перезагрузить Windows сейчас?")
+            : PersonalLabel(L"Shut down Windows now?", L"Выключить Windows сейчас?");
+        if (MessageBoxW(hwnd, prompt, L"Dynamic Island",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+        if (!EnableShutdownPrivilegeForCurrentProcess()) {
+            MessageBoxW(hwnd, PersonalLabel(L"Windows shutdown permission could not be enabled.",
+                                            L"Не удалось получить разрешение на завершение работы Windows."),
+                        L"Dynamic Island", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const UINT flags = restart ? EWX_REBOOT : EWX_POWEROFF;
+        if (!ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) {
+            MessageBoxW(hwnd, PersonalLabel(L"Windows rejected the power command.",
+                                            L"Windows отклонила команду питания."),
+                        L"Dynamic Island", MB_OK | MB_ICONWARNING);
+        }
+    }
+}
+
 // Shared by the scrubber's live drag updates and its on-release commit.
 void SeekMediaToTicks(int64_t targetTicks) {
     StartBackground([targetTicks]() {
@@ -12968,8 +13123,8 @@ static void PersonalDismissSurface(HWND hwnd, bool gameStrip) {
     g_layoutDirty = true;
 }
 void AppendPersonalPages(HMENU menu,bool mediaActive,const Settings& settings) {
-    const int pages[]={3,0,7,2,6,10,12,5,11,8,4};
-    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы")};
+    const int pages[]={3,0,7,2,6,10,12,5,11,8,4,13};
+    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы"),PersonalLabel(L"Quick Settings",L"Быстрые настройки")};
     for(size_t i=0;i<ARRAYSIZE(pages);++i) {
         const int page=pages[i],group=PersonalGroup(page);
         if((group==7&&!settings.weather)||(group==2&&!settings.hardwareMonitorModule)||
@@ -12984,7 +13139,7 @@ void PersonalPagesMenu(HWND hwnd,bool mediaActive) {
     POINT pt{}; GetCursorPos(&pt);
     const UINT cmd=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
-    if(cmd>=5100 && cmd<=5112) PersonalOpenPage(static_cast<int>(cmd-5100),mediaActive,settings);
+    if(cmd>=5100 && cmd<=5113) PersonalOpenPage(static_cast<int>(cmd-5100),mediaActive,settings);
 }
 void PersonalWeatherMenu(HWND hwnd);
 void PersonalApplyGameCommand(HWND hwnd,UINT cmd);
@@ -13189,7 +13344,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         return;
     }
 
-    if (cmd>=5100 && cmd<=5112) { PersonalOpenPage(static_cast<int>(cmd-5100),personalMedia,personalSettings); return; }
+    if (cmd>=5100 && cmd<=5113) { PersonalOpenPage(static_cast<int>(cmd-5100),personalMedia,personalSettings); return; }
     if (cmd==5008) { PersonalToolsMenu(hwnd); return; }
     if (cmd==5009) { PersonalToolsMenu(hwnd,5); return; }
     if (cmd==5010) { PersonalToolsMenu(hwnd,6); return; }
@@ -17199,6 +17354,41 @@ class Renderer {
             button(left,top+114,w,PersonalLabel(L"Overlay",L"Оверлей"),overlay);
             button(left+w+8,top+114,w,PersonalLabel(L"Hide fullscreen",L"Скрыть в игре"),settings.autoHideFullscreen);
             line(PersonalLabel(L"Click the overlay to exit",L"Нажми на оверлей для выхода"),left,top+151,right-left);
+        } else if(page==13) {
+            line(PersonalLabel(L"Quick Settings",L"Быстрые настройки"),left,top+5,right-left,true);
+            const float tileW=(right-left-8)*0.5f;
+            auto quickTile=[&](int row,int col,const std::wstring& label,const std::wstring& value,bool active=false) {
+                const float x=left+col*(tileW+8);
+                const float y=top+29+row*36;
+                DrawCard(D2D1::RectF(x,y,x+tileW,y+32),8.0f,active);
+                line(label,x+8,y+0,tileW-16);
+                line(value,x+8,y+13,tileW-16,true);
+            };
+            wchar_t network[64]{};
+            swprintf_s(network,L"Down %.1f / Up %.1f Mbps",state.system.netDownMbps,state.system.netUpMbps);
+            const bool tunnel=state.system.vpnAdapterUp;
+            const bool proxy=state.system.proxyConfigured;
+            const bool dark=g_windowsDarkMode.load(std::memory_order_relaxed);
+            const std::wstring brightness=state.brightness.active
+                ? std::to_wstring(state.brightness.percent)+L"%"
+                : std::wstring(PersonalLabel(L"Open display settings",L"Настройки экрана"));
+            const std::wstring volume=state.system.volumeMuted
+                ? std::wstring(PersonalLabel(L"Muted",L"Без звука"))
+                : std::to_wstring(state.system.volumePercent)+L"%";
+            quickTile(0,0,PersonalLabel(L"Ethernet",L"Ethernet"),PersonalLabel(L"Open network settings",L"Настройки сети"));
+            quickTile(0,1,PersonalLabel(L"Bluetooth",L"Bluetooth"),PersonalLabel(L"Manage devices",L"Устройства"));
+            quickTile(1,0,PersonalLabel(L"VPN / HAPP",L"VPN / HAPP"),
+                      tunnel?PersonalLabel(L"Tunnel detected",L"Туннель обнаружен"):
+                      proxy?PersonalLabel(L"Proxy configured",L"Прокси настроен"):
+                            PersonalLabel(L"No tunnel detected",L"Туннель не обнаружен"),tunnel||proxy);
+            quickTile(1,1,PersonalLabel(L"Windows theme",L"Тема Windows"),
+                      dark?PersonalLabel(L"Dark mode",L"Тёмная тема"):PersonalLabel(L"Light mode",L"Светлая тема"),dark);
+            quickTile(2,0,PersonalLabel(L"Brightness",L"Яркость"),brightness);
+            quickTile(2,1,PersonalLabel(L"Volume",L"Громкость"),volume,!state.system.volumeMuted);
+            quickTile(3,0,PersonalLabel(L"Power",L"Питание"),PersonalLabel(L"Lock / Sleep / Restart",L"Блокировка / Сон / Рестарт"));
+            quickTile(3,1,PersonalLabel(L"Hardware",L"Оборудование"),
+                      L"CPU "+std::to_wstring(state.system.cpuPercent)+L"% · RAM "+
+                      std::to_wstring(state.system.memoryPercent)+L"%");
         } else if(page==8) {
             line(PersonalLabel(L"Quick tools",L"Инструменты"),left,top+9,right-left,true);
             double elapsed=g_personalWatchElapsed+(g_personalWatchRunning?NowSeconds()-g_personalWatchStart:0);
@@ -25363,6 +25553,32 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 else if(cp.x>=left+w+8) PersonalApplyGameCommand(hwnd,57);
                                 return 0;
                             }
+                        }
+                        if(page==13 && cp.y>=29 && cp.y<=173) {
+                            const float tileW=(right-left-8)*0.5f;
+                            const int row=ClampInt(static_cast<int>((cp.y-29)/36.0f),0,3);
+                            const int col=cp.x>=left+tileW+8?1:0;
+                            if(row==0 && col==0) {
+                                ShellExecuteW(nullptr,L"open",L"ms-settings:network-ethernet",nullptr,nullptr,SW_SHOWNORMAL);
+                            } else if(row==0 && col==1) {
+                                ShellExecuteW(nullptr,L"open",L"ms-settings:bluetooth",nullptr,nullptr,SW_SHOWNORMAL);
+                            } else if(row==1 && col==0) {
+                                OpenHappOrVpnSettings();
+                            } else if(row==1 && col==1) {
+                                ToggleWindowsDarkMode();
+                            } else if(row==2 && col==0) {
+                                ShellExecuteW(nullptr,L"open",L"ms-settings:display",nullptr,nullptr,SW_SHOWNORMAL);
+                            } else if(row==2 && col==1) {
+                                const float tileLeft=left+tileW+8;
+                                const float fraction=Clamp((cp.x-(tileLeft+8.0f))/std::max(1.0f,tileW-16.0f),0.0f,1.0f);
+                                SetEndpointVolumePercent(static_cast<int>(std::lround(fraction*100.0f)));
+                            } else if(row==3 && col==0) {
+                                ShowQuickSettingsPowerMenu(hwnd);
+                            } else if(row==3 && col==1) {
+                                PersonalOpenPage(2,mediaPageContext,settings);
+                            }
+                            g_layoutDirty=true;
+                            return 0;
                         }
                     }
                 }
