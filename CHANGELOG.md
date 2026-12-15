@@ -9,6 +9,7 @@
 - Added background PNG encoding so screenshot compression does not block the island's UI thread.
 - Added local arithmetic and common unit conversion support to Quick Lookup, with an immediate result row and no network request for local calculations.
 - Extended Quick Lookup with direct application launching from PATH / Start Menu and a fixed safe command catalogue for Screen Toolkit, App Shelf and Windows Settings. No arbitrary text is passed to a command interpreter.
+- Added four-zone Explorer file drop routing: File Tray, App Shelf, CF_HDROP clipboard copy and background ZIP creation. ZIP32 store mode leaves original files untouched.
 - VPN code and network integration were not changed. The existing VPN-related code is preserved as-is.
 - Windows compilation and runtime validation are still pending.
 
