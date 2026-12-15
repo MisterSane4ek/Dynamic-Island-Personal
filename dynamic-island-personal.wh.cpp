@@ -26008,12 +26008,13 @@ bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstrin
     for(const auto& path:paths) {
         const DWORD attributes=GetFileAttributesW(path.c_str());
         if(attributes==INVALID_FILE_ATTRIBUTES) continue;
-        if(firstValidPath.empty()) firstValidPath=path;
         if(attributes&FILE_ATTRIBUTE_DIRECTORY) {
             std::wstring root=path;
             while(root.size()>3&&(root.back()==L'\\'||root.back()==L'/')) root.pop_back();
+            if(firstValidPath.empty()) firstValidPath=root;
             PersonalZipCollectDirectory(root,BaseNameFromPath(root)+L"/",&sources,&visited);
         } else {
+            if(firstValidPath.empty()) firstValidPath=path;
             if(sources.size()<2000) sources.push_back({path,BaseNameFromPath(path)});
         }
     }
