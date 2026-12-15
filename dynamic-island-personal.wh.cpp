@@ -11479,6 +11479,7 @@ void PersonalOpenScreenshotFolder();
 
 bool PersonalLaunchPath(const std::wstring& path) {
     if(path.empty() || GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES) return false;
+    EndLookupSession(g_hwnd);
     SHELLEXECUTEINFOW info{};
     info.cbSize=sizeof(info);
     info.fMask=SEE_MASK_FLAG_NO_UI|SEE_MASK_NOCLOSEPROCESS;
@@ -11594,31 +11595,31 @@ bool PersonalLaunchApplication(const std::wstring& rawQuery) {
 bool PersonalTryRunSafeCommand(const std::wstring& rawQuery) {
     const std::wstring query=ToLowerCopy(CollapseWhitespace(LocalTrim(rawQuery)));
     if(query==L"screenshot"||query==L"region screenshot"||query==L"скриншот"||query==L"область") {
-        PersonalStartRegionScreenshot(g_hwnd); return true;
+        EndLookupSession(g_hwnd); PersonalStartRegionScreenshot(g_hwnd); return true;
     }
     if(query==L"full screenshot"||query==L"полный скриншот"||query==L"весь экран") {
-        PersonalCaptureScreen(g_hwnd,false); return true;
+        EndLookupSession(g_hwnd); PersonalCaptureScreen(g_hwnd,false); return true;
     }
     if(query==L"color picker"||query==L"пипетка") {
-        PersonalStartColorPicker(g_hwnd); return true;
+        EndLookupSession(g_hwnd); PersonalStartColorPicker(g_hwnd); return true;
     }
     if(query==L"ocr"||query==L"распознать текст") {
-        PersonalStartOcr(g_hwnd,false); return true;
+        EndLookupSession(g_hwnd); PersonalStartOcr(g_hwnd,false); return true;
     }
     if(query==L"clean text"||query==L"очистить текст") {
-        PersonalCleanClipboardText(g_hwnd); return true;
+        EndLookupSession(g_hwnd); PersonalCleanClipboardText(g_hwnd); return true;
     }
     if(query==L"open captures"||query==L"screenshot folder"||query==L"папка снимков") {
-        PersonalOpenScreenshotFolder(); return true;
+        EndLookupSession(g_hwnd); PersonalOpenScreenshotFolder(); return true;
     }
     if(query==L"screen toolkit"||query==L"инструменты экрана") {
-        PersonalOpenPage(14,false,GetSettingsCopy()); return true;
+        EndLookupSession(g_hwnd); PersonalOpenPage(14,false,GetSettingsCopy()); return true;
     }
     if(query==L"app shelf"||query==L"полка приложений") {
-        PersonalOpenPage(15,false,GetSettingsCopy()); return true;
+        EndLookupSession(g_hwnd); PersonalOpenPage(15,false,GetSettingsCopy()); return true;
     }
     if(query==L"quick settings"||query==L"быстрые настройки") {
-        PersonalOpenPage(13,false,GetSettingsCopy()); return true;
+        EndLookupSession(g_hwnd); PersonalOpenPage(13,false,GetSettingsCopy()); return true;
     }
     const wchar_t* settingsUri=nullptr;
     if(query==L"sound settings"||query==L"звук") settingsUri=L"ms-settings:sound";
@@ -11627,6 +11628,7 @@ bool PersonalTryRunSafeCommand(const std::wstring& rawQuery) {
     else if(query==L"bluetooth settings"||query==L"bluetooth"||query==L"блютуз") settingsUri=L"ms-settings:bluetooth";
     else if(query==L"windows settings"||query==L"настройки windows") settingsUri=L"ms-settings:";
     if(settingsUri) {
+        EndLookupSession(g_hwnd);
         const HINSTANCE result=ShellExecuteW(nullptr,L"open",settingsUri,nullptr,nullptr,SW_SHOWNORMAL);
         PersonalShowToolStatus(result>reinterpret_cast<HINSTANCE>(32)
             ?PersonalLabel(L"Windows Settings opened",L"Открыты параметры Windows")
