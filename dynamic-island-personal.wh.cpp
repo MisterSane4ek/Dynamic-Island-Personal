@@ -19127,7 +19127,9 @@ class Renderer {
         }
 
         // Collapsed UI
-        if (collapsedAlpha > 0.01f && mask && layer && !g_trayDragOver.load(std::memory_order_relaxed)) {
+        if (collapsedAlpha > 0.01f && mask && layer &&
+            !g_trayDragOver.load(std::memory_order_relaxed) &&
+            !g_universalDropOver.load(std::memory_order_relaxed)) {
             if (expandedAlpha <= 0.01f && !g_pinnedExpanded.load() && !g_clickExpanded.load()) { ResetTabTransition(); }
             target_->PushLayer(D2D1::LayerParameters(rect, mask.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), collapsedAlpha, nullptr, D2D1_LAYER_OPTIONS_NONE), layer);;
 
@@ -19220,7 +19222,8 @@ class Renderer {
         // resizes. Once fully expanded, the expanded layer takes over (flip animation,
         // source badge). Alpha is eased so switching tabs can't make it pop in.
         {
-            const bool trayDrag = g_trayDragOver.load(std::memory_order_relaxed);
+            const bool trayDrag = g_trayDragOver.load(std::memory_order_relaxed) ||
+                                  g_universalDropOver.load(std::memory_order_relaxed);
             const bool onMediaTab = NormalizedTabIndex(settings) == MediaTabIndex(settings);
             const float targetAlpha = trayDrag ? 0.0f : (onMediaTab ? 1.0f : collapsedAlpha);
 
