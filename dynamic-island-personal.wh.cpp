@@ -24451,8 +24451,10 @@ std::wstring PersonalScreenshotFolder() {
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Pictures, KF_FLAG_CREATE, nullptr, &known)) || !known) return {};
     std::wstring folder = std::wstring(known) + L"\\Screenshots\\Dynamic Island";
     CoTaskMemFree(known);
-    if (SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr) != ERROR_SUCCESS &&
-        GetFileAttributesW(folder.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
+    if (SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr) != ERROR_SUCCESS) {
+        const DWORD attributes = GetFileAttributesW(folder.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    }
     return folder;
 }
 
@@ -24764,7 +24766,10 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 ReleaseCapture();
                 if (state->selection.right-state->selection.left >= 4 &&
                     state->selection.bottom-state->selection.top >= 4) {
-                    PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection);
+                    if (!PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection)) {
+                        PersonalShowToolStatus(PersonalLabel(L"Screenshot failed",L"Не удалось сохранить скриншот"),
+                                               PersonalLabel(L"Could not write the PNG file.",L"Не удалось записать PNG-файл."));
+                    }
                     DestroyWindow(hwnd);
                 } else {
                     InvalidateRect(hwnd,nullptr,FALSE);
@@ -24779,7 +24784,10 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             if (wp == VK_RETURN && !state->colorMode) {
                 if (state->selection.right-state->selection.left >= 4 &&
                     state->selection.bottom-state->selection.top >= 4) {
-                    PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection);
+                    if (!PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection)) {
+                        PersonalShowToolStatus(PersonalLabel(L"Screenshot failed",L"Не удалось сохранить скриншот"),
+                                               PersonalLabel(L"Could not write the PNG file.",L"Не удалось записать PNG-файл."));
+                    }
                     DestroyWindow(hwnd);
                 }
                 return 0;
