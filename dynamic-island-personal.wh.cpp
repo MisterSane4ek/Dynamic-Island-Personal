@@ -11532,11 +11532,10 @@ bool PersonalLaunchApplication(const std::wstring& rawQuery) {
     const std::wstring query=LocalTrim(rawQuery);
     if(query.empty()||query.size()>80) return false;
     if(GetFileAttributesW(query.c_str())!=INVALID_FILE_ATTRIBUTES) {
-        if(PersonalLaunchPath(query)) {
-            PersonalShowToolStatus(PersonalLabel(L"Opened",L"Открыто"),query);
-            return true;
-        }
-        return false;
+        const bool launched=PersonalLaunchPath(query);
+        PersonalShowToolStatus(launched?PersonalLabel(L"Opened",L"Открыто")
+                                       :PersonalLabel(L"Could not open item",L"Не удалось открыть элемент"),query);
+        return true;
     }
 
     // Search PATH for an explicit executable name; no command interpreter is used.
@@ -11550,11 +11549,11 @@ bool PersonalLaunchApplication(const std::wstring& rawQuery) {
                                        static_cast<DWORD>(buffer.size()),buffer.data(),nullptr);
         if(length>0&&length<buffer.size()) {
             const std::wstring path(buffer.data(),length);
-            if(PersonalLaunchPath(path)) {
-                PersonalShowToolStatus(PersonalLabel(L"Application launched",L"Приложение запущено"),
-                                       BaseNameFromPath(path));
-                return true;
-            }
+            const bool launched=PersonalLaunchPath(path);
+            PersonalShowToolStatus(launched?PersonalLabel(L"Application launched",L"Приложение запущено")
+                                           :PersonalLabel(L"Could not launch application",L"Не удалось запустить приложение"),
+                                   BaseNameFromPath(path));
+            return true;
         }
     }
 
