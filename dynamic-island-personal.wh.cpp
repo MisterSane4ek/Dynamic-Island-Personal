@@ -531,7 +531,7 @@ We love community contributions! To ensure high-quality updates, please follow t
       - sunday: Sunday
   - QuickLookup: false
     $name: Quick Lookup (hotkey)
-    $description: "Press the Quick Lookup hotkey (Shortcuts tab) to open the island search box. It supports dictionary lookups, Wikipedia summaries, local arithmetic and local unit conversions. Arithmetic and unit conversions are calculated on-device without a network request. Dictionary and encyclopedia searches are sent only after you submit a word or phrase. Clipboard text is read only when you open the panel; recent searches stay in memory only."
+    $description: "Press the Quick Lookup hotkey (Shortcuts tab) to open the island launcher. It supports Start Menu application launching, a fixed safe command catalogue, dictionary lookups, Wikipedia summaries, local arithmetic and local unit conversions. Arithmetic and unit conversions are calculated on-device without a network request. Arbitrary command text is never passed to cmd.exe or PowerShell. Clipboard text is read only when you open the panel; recent searches stay in memory only."
   - FileTrayModule: false
     $name: File Tray (drag & drop shelf)
     $description: Adds a File Tray card to the scroll loop. Drag files onto the island to park them there, then click to open one, or use the right-click menu to clear the shelf. Files are only referenced, never copied or moved.
@@ -23157,7 +23157,7 @@ class Renderer {
                                      D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         DWRITE_TEXT_METRICS tm{};
         if (ui.text.empty()) {
-            auto hint = MakeLineLayout(PersonalLabel(L"Search, calculate or convert units",L"Поиск, вычисления и конвертация единиц"), textFormat_.Get(), 4096.0f, &tm);
+            auto hint = MakeLineLayout(PersonalLabel(L"Apps, commands, calculations and unit conversions",L"Приложения, команды, вычисления и конвертация единиц"), textFormat_.Get(), 4096.0f, &tm);
             if (hint) {
                 mutedBrush_->SetOpacity(0.50f);
                 target_->DrawTextLayout(D2D1::Point2F(areaLeft + 6.0f, midY - tm.height * 0.5f),
@@ -23206,8 +23206,8 @@ class Renderer {
 
         if (rows.empty()) {
             DWRITE_TEXT_METRICS tm{};
-            auto hint = MakeLineLayout(PersonalLabel(L"Type a word, expression or unit conversion, then press Enter",
-                                                     L"Введите слово, выражение или перевод единиц и нажмите Enter"),
+            auto hint = MakeLineLayout(PersonalLabel(L"Type an app name, command, word or expression, then press Enter",
+                                                     L"Введите приложение, команду, слово или выражение и нажмите Enter"),
                                        smallTextFormat_.Get(), right - left - 8.0f, &tm, true);
             if (hint) {
                 mutedBrush_->SetOpacity(0.60f);
