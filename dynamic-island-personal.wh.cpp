@@ -11467,6 +11467,176 @@ void CloseLookupPanel(HWND hwnd) {
 }
 
 // Runs a lookup and shows the outcome in the panel.
+
+// ── Safe local command catalogue and Start Menu application launch ────────────
+void PersonalShowToolStatus(const std::wstring& title, const std::wstring& body);
+void PersonalStartRegionScreenshot(HWND owner);
+void PersonalStartColorPicker(HWND owner);
+void PersonalStartOcr(HWND owner, bool wholeScreen);
+void PersonalCleanClipboardText(HWND owner);
+void PersonalCaptureScreen(HWND owner, bool allMonitors);
+void PersonalOpenScreenshotFolder();
+
+bool PersonalLaunchPath(const std::wstring& path) {
+    if(path.empty() || GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES) return false;
+    SHELLEXECUTEINFOW info{};
+    info.cbSize=sizeof(info);
+    info.fMask=SEE_MASK_FLAG_NO_UI|SEE_MASK_NOCLOSEPROCESS;
+    info.lpFile=path.c_str();
+    info.nShow=SW_SHOWNORMAL;
+    const bool launched=ShellExecuteExW(&info)!=FALSE;
+    if(info.hProcess) CloseHandle(info.hProcess);
+    return launched;
+}
+
+struct PersonalStartMenuMatch {
+    std::wstring label;
+    std::wstring path;
+};
+
+void PersonalSearchStartMenuDirectory(const std::wstring& directory,const std::wstring& query,
+                                      int depth,size_t* visited,
+                                      std::vector<PersonalStartMenuMatch>* exact,
+                                      std::vector<PersonalStartMenuMatch>* partial) {
+    if(!visited||!exact||!partial||depth>5||*visited>=2500||exact->size()>1||partial->size()>1) return;
+    WIN32_FIND_DATAW data{};
+    const std::wstring pattern=directory+L"\\*";
+    HANDLE find=FindFirstFileW(pattern.c_str(),&data);
+    if(find==INVALID_HANDLE_VALUE) return;
+    do {
+        if(wcscmp(data.cFileName,L".")==0||wcscmp(data.cFileName,L"..")==0) continue;
+        if(++(*visited)>2500) break;
+        const std::wstring path=directory+L"\\"+data.cFileName;
+        if(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
+            if(depth<5 && !(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+                PersonalSearchStartMenuDirectory(path,query,depth+1,visited,exact,partial);
+            continue;
+        }
+        const std::wstring lowerName=ToLowerCopy(data.cFileName);
+        const size_t dot=lowerName.find_last_of(L'.');
+        if(dot==std::wstring::npos) continue;
+        const std::wstring extension=lowerName.substr(dot);
+        if(extension!=L".lnk"&&extension!=L".url"&&extension!=L".exe") continue;
+        const std::wstring label=data.cFileName;
+        const std::wstring stem=lowerName.substr(0,dot);
+        PersonalStartMenuMatch match{label,path};
+        if(stem==query) exact->push_back(std::move(match));
+        else if(stem.find(query)!=std::wstring::npos && partial->size()<3) partial->push_back(std::move(match));
+        if(exact->size()>1) break;
+    } while(FindNextFileW(find,&data));
+    FindClose(find);
+}
+
+bool PersonalLaunchApplication(const std::wstring& rawQuery) {
+    const std::wstring query=LocalTrim(rawQuery);
+    if(query.empty()||query.size()>80) return false;
+    if(GetFileAttributesW(query.c_str())!=INVALID_FILE_ATTRIBUTES) {
+        if(PersonalLaunchPath(query)) {
+            PersonalShowToolStatus(PersonalLabel(L"Opened",L"Открыто"),query);
+            return true;
+        }
+        return false;
+    }
+
+    // Search PATH for an explicit executable name; no command interpreter is used.
+    if(query.find_first_of(L"\\/:*?\"<>|")==std::wstring::npos) {
+        std::wstring executable=query;
+        const std::wstring lowerExecutable=ToLowerCopy(executable);
+        if(lowerExecutable.size()<4 || lowerExecutable.substr(lowerExecutable.size()-4)!=L".exe")
+            executable+=L".exe";
+        std::vector<wchar_t> buffer(32768);
+        const DWORD length=SearchPathW(nullptr,executable.c_str(),nullptr,
+                                       static_cast<DWORD>(buffer.size()),buffer.data(),nullptr);
+        if(length>0&&length<buffer.size()) {
+            const std::wstring path(buffer.data(),length);
+            if(PersonalLaunchPath(path)) {
+                PersonalShowToolStatus(PersonalLabel(L"Application launched",L"Приложение запущено"),
+                                       BaseNameFromPath(path));
+                return true;
+            }
+        }
+    }
+
+    const std::wstring lowerQuery=ToLowerCopy(query);
+    if(lowerQuery.find_first_of(L"\\/:*?\"<>|")==std::wstring::npos) {
+        std::vector<PersonalStartMenuMatch> exact,partial;
+        size_t visited=0;
+        for(REFKNOWNFOLDERID folderId : {FOLDERID_Programs,FOLDERID_CommonPrograms}) {
+            PWSTR known=nullptr;
+            if(SUCCEEDED(SHGetKnownFolderPath(folderId,0,nullptr,&known))&&known) {
+                PersonalSearchStartMenuDirectory(known,lowerQuery,0,&visited,&exact,&partial);
+                CoTaskMemFree(known);
+            }
+            if(exact.size()>1) break;
+        }
+        const PersonalStartMenuMatch* match=nullptr;
+        if(exact.size()==1) match=&exact.front();
+        else if(exact.empty()&&partial.size()==1) match=&partial.front();
+        if(match) {
+            if(PersonalLaunchPath(match->path)) {
+                PersonalShowToolStatus(PersonalLabel(L"Application launched",L"Приложение запущено"),
+                                       match->label);
+                return true;
+            }
+            PersonalShowToolStatus(PersonalLabel(L"Could not launch application",L"Не удалось запустить приложение"),
+                                   match->label);
+            return true;
+        }
+        if(exact.size()>1||partial.size()>1) {
+            PersonalShowToolStatus(PersonalLabel(L"More than one app matches",L"Найдено несколько приложений"),
+                                   PersonalLabel(L"Refine the application name.",L"Уточните название приложения."));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PersonalTryRunSafeCommand(const std::wstring& rawQuery) {
+    const std::wstring query=ToLowerCopy(CollapseWhitespace(LocalTrim(rawQuery)));
+    if(query==L"screenshot"||query==L"region screenshot"||query==L"скриншот"||query==L"область") {
+        PersonalStartRegionScreenshot(g_hwnd); return true;
+    }
+    if(query==L"full screenshot"||query==L"полный скриншот"||query==L"весь экран") {
+        PersonalCaptureScreen(g_hwnd,false); return true;
+    }
+    if(query==L"color picker"||query==L"пипетка") {
+        PersonalStartColorPicker(g_hwnd); return true;
+    }
+    if(query==L"ocr"||query==L"распознать текст") {
+        PersonalStartOcr(g_hwnd,false); return true;
+    }
+    if(query==L"clean text"||query==L"очистить текст") {
+        PersonalCleanClipboardText(g_hwnd); return true;
+    }
+    if(query==L"open captures"||query==L"screenshot folder"||query==L"папка снимков") {
+        PersonalOpenScreenshotFolder(); return true;
+    }
+    if(query==L"screen toolkit"||query==L"инструменты экрана") {
+        PersonalOpenPage(14,false,GetSettingsCopy()); return true;
+    }
+    if(query==L"app shelf"||query==L"полка приложений") {
+        PersonalOpenPage(15,false,GetSettingsCopy()); return true;
+    }
+    if(query==L"quick settings"||query==L"быстрые настройки") {
+        PersonalOpenPage(13,false,GetSettingsCopy()); return true;
+    }
+    const wchar_t* settingsUri=nullptr;
+    if(query==L"sound settings"||query==L"звук") settingsUri=L"ms-settings:sound";
+    else if(query==L"network settings"||query==L"сеть") settingsUri=L"ms-settings:network";
+    else if(query==L"display settings"||query==L"экран") settingsUri=L"ms-settings:display";
+    else if(query==L"bluetooth settings"||query==L"bluetooth"||query==L"блютуз") settingsUri=L"ms-settings:bluetooth";
+    else if(query==L"windows settings"||query==L"настройки windows") settingsUri=L"ms-settings:";
+    if(settingsUri) {
+        const HINSTANCE result=ShellExecuteW(nullptr,L"open",settingsUri,nullptr,nullptr,SW_SHOWNORMAL);
+        PersonalShowToolStatus(result>reinterpret_cast<HINSTANCE>(32)
+            ?PersonalLabel(L"Windows Settings opened",L"Открыты параметры Windows")
+            :PersonalLabel(L"Could not open Settings",L"Не удалось открыть параметры"),
+            settingsUri);
+        return true;
+    }
+    return false;
+}
+
 void SubmitLookup(const std::wstring& rawText) {
     const std::wstring query = QuickLookup::NormalizeQuery(rawText);
     if (query.empty() || query.size() > QuickLookup::kMaxQueryChars) {
@@ -11485,6 +11655,7 @@ void SubmitLookup(const std::wstring& rawText) {
     snap.active = true;
     snap.query = query;
 
+    if(PersonalTryRunSafeCommand(query)) return;
     std::wstring localValue, localDetail;
     if(LocalTryEvaluateQuery(query,&localValue,&localDetail)) {
         QuickLookup::Result local;
@@ -11500,6 +11671,8 @@ void SubmitLookup(const std::wstring& rawText) {
         PublishNewLookup(snap,false);
         return;
     }
+
+    if(PersonalLaunchApplication(query)) return;
 
     const std::wstring key = ToLowerCopy(query);
     bool cachedFound = false;
