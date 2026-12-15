@@ -25,7 +25,7 @@ const char *quirc_version(void)
 
 struct quirc *quirc_new(void)
 {
-	struct quirc *q = malloc(sizeof(*q));
+	struct quirc *q = static_cast<struct quirc *>(malloc(sizeof(*q)));
 
 	if (!q)
 		return NULL;
@@ -66,7 +66,7 @@ int quirc_resize(struct quirc *q, int w, int h)
 	 * alloc a new buffer for q->image. We avoid realloc(3) because we want
 	 * on failure to be leave `q` in a consistant, unmodified state.
 	 */
-	image = calloc(w, h);
+	image = static_cast<uint8_t *>(calloc(static_cast<size_t>(w), static_cast<size_t>(h)));
 	if (!image)
 		goto fail;
 
@@ -91,7 +91,7 @@ int quirc_resize(struct quirc *q, int w, int h)
 
 	/* alloc a new buffer for q->pixels if needed */
 	if (!QUIRC_PIXEL_ALIAS_IMAGE) {
-		pixels = calloc(newdim, sizeof(quirc_pixel_t));
+		pixels = static_cast<quirc_pixel_t *>(calloc(newdim, sizeof(quirc_pixel_t)));
 		if (!pixels)
 			goto fail;
 	}
@@ -119,7 +119,7 @@ int quirc_resize(struct quirc *q, int w, int h)
 	if (vars_byte_size / sizeof(*vars) != num_vars) {
 		goto fail; /* size_t overflow */
 	}
-	vars = malloc(vars_byte_size);
+	vars = static_cast<struct quirc_flood_fill_vars *>(malloc(vars_byte_size));
 	if (!vars)
 		goto fail;
 
@@ -151,21 +151,17 @@ int quirc_count(const struct quirc *q)
 	return q->num_grids;
 }
 
-static const char *const error_table[] = {
-	[QUIRC_SUCCESS] = "Success",
-	[QUIRC_ERROR_INVALID_GRID_SIZE] = "Invalid grid size",
-	[QUIRC_ERROR_INVALID_VERSION] = "Invalid version",
-	[QUIRC_ERROR_FORMAT_ECC] = "Format data ECC failure",
-	[QUIRC_ERROR_DATA_ECC] = "ECC failure",
-	[QUIRC_ERROR_UNKNOWN_DATA_TYPE] = "Unknown data type",
-	[QUIRC_ERROR_DATA_OVERFLOW] = "Data overflow",
-	[QUIRC_ERROR_DATA_UNDERFLOW] = "Data underflow"
-};
-
 const char *quirc_strerror(quirc_decode_error_t err)
 {
-	if (err >= 0 && err < sizeof(error_table) / sizeof(error_table[0]))
-		return error_table[err];
-
-	return "Unknown error";
+	switch (err) {
+	case QUIRC_SUCCESS: return "Success";
+	case QUIRC_ERROR_INVALID_GRID_SIZE: return "Invalid grid size";
+	case QUIRC_ERROR_INVALID_VERSION: return "Invalid version";
+	case QUIRC_ERROR_FORMAT_ECC: return "Format data ECC failure";
+	case QUIRC_ERROR_DATA_ECC: return "ECC failure";
+	case QUIRC_ERROR_UNKNOWN_DATA_TYPE: return "Unknown data type";
+	case QUIRC_ERROR_DATA_OVERFLOW: return "Data overflow";
+	case QUIRC_ERROR_DATA_UNDERFLOW: return "Data underflow";
+	default: return "Unknown error";
+	}
 }
