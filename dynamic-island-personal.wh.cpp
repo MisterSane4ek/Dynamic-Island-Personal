@@ -721,6 +721,7 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
