@@ -712,6 +712,9 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cwctype>
+#include <locale>
+#include <iomanip>
 #include <cstdint>
 #include <cwchar>
 #include <cstring>
@@ -10338,6 +10341,242 @@ std::wstring LookupTypedQuery(const LookupUiState& ui) {
     return ui.text.substr(a, b - a + 1);
 }
 
+
+std::wstring LocalTrim(const std::wstring& value) {
+    const size_t first=value.find_first_not_of(L" \t\r\n");
+    if(first==std::wstring::npos) return {};
+    const size_t last=value.find_last_not_of(L" \t\r\n");
+    return value.substr(first,last-first+1);
+}
+
+std::wstring LocalFormatNumber(double value) {
+    if(!std::isfinite(value)) return {};
+    std::wostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << std::setprecision(12) << std::defaultfloat << value;
+    return stream.str();
+}
+
+class LocalMathParser {
+public:
+    explicit LocalMathParser(const std::wstring& text) : text_(text) {}
+    bool Evaluate(double* result) {
+        if(!result) return false;
+        failed_=false; position_=0;
+        const double value=ParseExpression();
+        SkipSpaces();
+        if(failed_ || position_!=text_.size() || !std::isfinite(value)) return false;
+        *result=value;
+        return true;
+    }
+private:
+    const std::wstring& text_;
+    size_t position_=0;
+    bool failed_=false;
+    void SkipSpaces() {
+        while(position_<text_.size() && iswspace(text_[position_])) ++position_;
+    }
+    bool Consume(wchar_t ch) {
+        SkipSpaces();
+        if(position_<text_.size() && text_[position_]==ch) { ++position_; return true; }
+        return false;
+    }
+    double ParseExpression() {
+        double value=ParseTerm();
+        while(!failed_) {
+            if(Consume(L'+')) value+=ParseTerm();
+            else if(Consume(L'-')) value-=ParseTerm();
+            else break;
+        }
+        return value;
+    }
+    double ParseTerm() {
+        double value=ParsePower();
+        while(!failed_) {
+            if(Consume(L'*')) value*=ParsePower();
+            else if(Consume(L'/')) {
+                const double divisor=ParsePower();
+                if(std::fabs(divisor)<1e-15) { failed_=true; return 0.0; }
+                value/=divisor;
+            } else if(Consume(L'%')) {
+                const double divisor=ParsePower();
+                if(std::fabs(divisor)<1e-15) { failed_=true; return 0.0; }
+                value=std::fmod(value,divisor);
+            } else break;
+        }
+        return value;
+    }
+    double ParsePower() {
+        double value=ParseUnary();
+        if(Consume(L'^')) value=std::pow(value,ParsePower());
+        return value;
+    }
+    double ParseUnary() {
+        if(Consume(L'+')) return ParseUnary();
+        if(Consume(L'-')) return -ParseUnary();
+        return ParsePrimary();
+    }
+    double ParsePrimary() {
+        SkipSpaces();
+        if(Consume(L'(')) {
+            const double value=ParseExpression();
+            if(!Consume(L')')) failed_=true;
+            return value;
+        }
+        if(position_>=text_.size()) { failed_=true; return 0.0; }
+        if(iswalpha(text_[position_])) {
+            std::wstring name;
+            while(position_<text_.size() && (iswalpha(text_[position_]) || text_[position_]==L'_'))
+                name.push_back(static_cast<wchar_t>(towlower(text_[position_++])));
+            if(name==L"pi") return 3.14159265358979323846;
+            if(name==L"e") return 2.71828182845904523536;
+            if(!Consume(L'(')) { failed_=true; return 0.0; }
+            const double argument=ParseExpression();
+            if(!Consume(L')')) { failed_=true; return 0.0; }
+            if(name==L"sqrt") {
+                if(argument<0.0) failed_=true;
+                return failed_?0.0:std::sqrt(argument);
+            }
+            if(name==L"abs") return std::fabs(argument);
+            if(name==L"sin") return std::sin(argument);
+            if(name==L"cos") return std::cos(argument);
+            if(name==L"tan") return std::tan(argument);
+            if(name==L"log") {
+                if(argument<=0.0) failed_=true;
+                return failed_?0.0:std::log10(argument);
+            }
+            if(name==L"ln") {
+                if(argument<=0.0) failed_=true;
+                return failed_?0.0:std::log(argument);
+            }
+            if(name==L"floor") return std::floor(argument);
+            if(name==L"ceil") return std::ceil(argument);
+            if(name==L"round") return std::round(argument);
+            failed_=true;
+            return 0.0;
+        }
+        const wchar_t* begin=text_.c_str()+position_;
+        wchar_t* end=nullptr;
+        const double value=std::wcstod(begin,&end);
+        if(end==begin) { failed_=true; return 0.0; }
+        position_=static_cast<size_t>(end-text_.c_str());
+        return value;
+    }
+};
+
+enum class LocalUnitCategory { Length, Mass, Temperature, Volume, Speed };
+struct LocalUnitDefinition {
+    LocalUnitCategory category;
+    double scale;
+    double offset;
+    const wchar_t* label;
+};
+
+std::wstring LocalNormalizeUnit(std::wstring value) {
+    value=ToLowerCopy(LocalTrim(value));
+    std::replace(value.begin(),value.end(),L'ё',L'е');
+    value.erase(std::remove_if(value.begin(),value.end(),[](wchar_t ch) {
+        return iswspace(ch) || ch==L'.' || ch==L',';
+    }),value.end());
+    if(value==L"км"||value==L"километр"||value==L"километра"||value==L"километров"||value==L"km"||value==L"kilometer"||value==L"kilometers") return L"km";
+    if(value==L"м"||value==L"метр"||value==L"метра"||value==L"метров"||value==L"m"||value==L"meter"||value==L"meters") return L"m";
+    if(value==L"см"||value==L"сантиметр"||value==L"сантиметра"||value==L"сантиметров"||value==L"cm"||value==L"centimeter"||value==L"centimeters") return L"cm";
+    if(value==L"мм"||value==L"миллиметр"||value==L"миллиметра"||value==L"миллиметров"||value==L"mm"||value==L"millimeter"||value==L"millimeters") return L"mm";
+    if(value==L"миля"||value==L"мили"||value==L"миль"||value==L"mile"||value==L"miles"||value==L"mi"||value==L"милю") return L"mi";
+    if(value==L"фут"||value==L"фута"||value==L"футов"||value==L"foot"||value==L"feet"||value==L"ft") return L"ft";
+    if(value==L"дюйм"||value==L"дюйма"||value==L"дюймов"||value==L"inch"||value==L"inches"||value==L"in") return L"in";
+    if(value==L"ярд"||value==L"ярда"||value==L"ярдов"||value==L"yard"||value==L"yards"||value==L"yd") return L"yd";
+    if(value==L"кг"||value==L"килограмм"||value==L"килограмма"||value==L"килограммов"||value==L"kg"||value==L"kilogram"||value==L"kilograms") return L"kg";
+    if(value==L"г"||value==L"грамм"||value==L"грамма"||value==L"граммов"||value==L"g"||value==L"gram"||value==L"grams") return L"g";
+    if(value==L"мг"||value==L"миллиграмм"||value==L"миллиграмма"||value==L"миллиграммов"||value==L"mg") return L"mg";
+    if(value==L"фунт"||value==L"фунта"||value==L"фунтов"||value==L"lb"||value==L"lbs"||value==L"pound"||value==L"pounds") return L"lb";
+    if(value==L"унция"||value==L"унции"||value==L"унций"||value==L"oz"||value==L"ounce"||value==L"ounces") return L"oz";
+    if(value==L"градус"||value==L"градуса"||value==L"градусов"||value==L"цельсия"||value==L"цельсий"||value==L"celsius"||value==L"°c"||value==L"c"||value==L"degrees") return L"c";
+    if(value==L"фаренгейт"||value==L"фаренгейта"||value==L"фаренгейтов"||value==L"fahrenheit"||value==L"°f"||value==L"f") return L"f";
+    if(value==L"кельвин"||value==L"кельвина"||value==L"кельвинов"||value==L"kelvin"||value==L"k") return L"k";
+    if(value==L"л"||value==L"литр"||value==L"литра"||value==L"литров"||value==L"l"||value==L"liter"||value==L"liters") return L"l";
+    if(value==L"мл"||value==L"миллилитр"||value==L"миллилитра"||value==L"миллилитров"||value==L"ml"||value==L"milliliter"||value==L"milliliters") return L"ml";
+    if(value==L"галлон"||value==L"галлона"||value==L"галлонов"||value==L"gallon"||value==L"gallons"||value==L"gal") return L"gal";
+    if(value==L"км/ч"||value==L"кмч"||value==L"km/h"||value==L"kph") return L"kmh";
+    if(value==L"миль/ч"||value==L"мильч"||value==L"mph") return L"mph";
+    if(value==L"м/с"||value==L"мс"||value==L"m/s"||value==L"mps") return L"ms";
+    return {};
+}
+
+bool LocalGetUnitDefinition(const std::wstring& raw, LocalUnitDefinition* out) {
+    if(!out) return false;
+    const std::wstring unit=LocalNormalizeUnit(raw);
+    if(unit==L"km") *out={LocalUnitCategory::Length,1000.0,0.0,L"km"};
+    else if(unit==L"m") *out={LocalUnitCategory::Length,1.0,0.0,L"m"};
+    else if(unit==L"cm") *out={LocalUnitCategory::Length,0.01,0.0,L"cm"};
+    else if(unit==L"mm") *out={LocalUnitCategory::Length,0.001,0.0,L"mm"};
+    else if(unit==L"mi") *out={LocalUnitCategory::Length,1609.344,0.0,L"mi"};
+    else if(unit==L"ft") *out={LocalUnitCategory::Length,0.3048,0.0,L"ft"};
+    else if(unit==L"in") *out={LocalUnitCategory::Length,0.0254,0.0,L"in"};
+    else if(unit==L"yd") *out={LocalUnitCategory::Length,0.9144,0.0,L"yd"};
+    else if(unit==L"kg") *out={LocalUnitCategory::Mass,1.0,0.0,L"kg"};
+    else if(unit==L"g") *out={LocalUnitCategory::Mass,0.001,0.0,L"g"};
+    else if(unit==L"mg") *out={LocalUnitCategory::Mass,0.000001,0.0,L"mg"};
+    else if(unit==L"lb") *out={LocalUnitCategory::Mass,0.45359237,0.0,L"lb"};
+    else if(unit==L"oz") *out={LocalUnitCategory::Mass,0.028349523125,0.0,L"oz"};
+    else if(unit==L"c") *out={LocalUnitCategory::Temperature,1.0,273.15,L"°C"};
+    else if(unit==L"f") *out={LocalUnitCategory::Temperature,5.0/9.0,459.67,L"°F"};
+    else if(unit==L"k") *out={LocalUnitCategory::Temperature,1.0,0.0,L"K"};
+    else if(unit==L"l") *out={LocalUnitCategory::Volume,1.0,0.0,L"L"};
+    else if(unit==L"ml") *out={LocalUnitCategory::Volume,0.001,0.0,L"mL"};
+    else if(unit==L"gal") *out={LocalUnitCategory::Volume,3.785411784,0.0,L"gal"};
+    else if(unit==L"kmh") *out={LocalUnitCategory::Speed,1.0/3.6,0.0,L"km/h"};
+    else if(unit==L"mph") *out={LocalUnitCategory::Speed,0.44704,0.0,L"mph"};
+    else if(unit==L"ms") *out={LocalUnitCategory::Speed,1.0,0.0,L"m/s"};
+    else return false;
+    return true;
+}
+
+bool LocalTryUnitConversion(const std::wstring& query, std::wstring* valueText, std::wstring* detailText) {
+    if(!valueText||!detailText) return false;
+    const wchar_t* begin=query.c_str();
+    wchar_t* numberEnd=nullptr;
+    const double value=std::wcstod(begin,&numberEnd);
+    if(numberEnd==begin || !std::isfinite(value)) return false;
+    std::wstring remainder=LocalTrim(numberEnd);
+    size_t split=remainder.find(L" в ");
+    size_t delimiterLength=3;
+    if(split==std::wstring::npos) { split=remainder.find(L" to "); delimiterLength=4; }
+    if(split==std::wstring::npos) return false;
+    const std::wstring fromText=LocalTrim(remainder.substr(0,split));
+    const std::wstring toText=LocalTrim(remainder.substr(split+delimiterLength));
+    LocalUnitDefinition from{},to{};
+    if(!LocalGetUnitDefinition(fromText,&from)||!LocalGetUnitDefinition(toText,&to)||
+       from.category!=to.category) return false;
+    const double base=(value+from.offset)*from.scale;
+    const double converted=base/to.scale-to.offset;
+    if(!std::isfinite(converted)) return false;
+    *valueText=LocalFormatNumber(converted)+L" "+to.label;
+    *detailText=LocalFormatNumber(value)+L" "+from.label+L"  →  "+*valueText;
+    return true;
+}
+
+bool LocalTryEvaluateQuery(const std::wstring& query, std::wstring* valueText, std::wstring* detailText) {
+    if(!valueText||!detailText) return false;
+    if(LocalTryUnitConversion(query,valueText,detailText)) return true;
+    const std::wstring expression=LocalTrim(query);
+    if(expression.empty() || expression.size()>96) return false;
+    // Do not interpret ordinary words as commands: only numeric expressions and
+    // the small, explicit math-function grammar are accepted.
+    bool hasDigit=false,hasOperator=false;
+    for(wchar_t ch:expression) {
+        if(iswdigit(ch)) hasDigit=true;
+        if(ch==L'+'||ch==L'-'||ch==L'*'||ch==L'/'||ch==L'%'||ch==L'^'||ch==L'('||ch==L')') hasOperator=true;
+    }
+    if(!hasDigit || !hasOperator) return false;
+    LocalMathParser parser(expression);
+    double result=0.0;
+    if(!parser.Evaluate(&result)) return false;
+    *valueText=LocalFormatNumber(result);
+    *detailText=PersonalLabel(L"Calculator · local",L"Калькулятор · локально");
+    return !valueText->empty();
+}
+
 std::vector<LookupRow> BuildLookupRows(const std::vector<LookupRecent>& recents,
                                        const LookupUiState& ui) {
     std::vector<LookupRow> rows;
@@ -10359,6 +10598,11 @@ std::vector<LookupRow> BuildLookupRows(const std::vector<LookupRecent>& recents,
         return rows;
     }
 
+    std::wstring localValue, localDetail;
+    if(LocalTryEvaluateQuery(typed,&localValue,&localDetail)) {
+        rows.push_back({LookupRowKind::Typed,typed,localValue,localDetail});
+        return rows;
+    }
     rows.push_back({LookupRowKind::Typed, typed, typed, std::wstring()});
     const std::wstring needle = ToLowerCopy(typed);
     for (const LookupRecent& r : recents) {
@@ -11234,6 +11478,18 @@ void SubmitLookup(const std::wstring& rawText) {
     LookupSnapshot snap;
     snap.active = true;
     snap.query = query;
+
+    std::wstring localValue, localDetail;
+    if(LocalTryEvaluateQuery(query,&localValue,&localDetail)) {
+        QuickLookup::Result local;
+        local.title=localValue;
+        local.subtitle=localDetail;
+        local.body=PersonalLabel(L"Calculated locally. No network request was made.",L"Вычислено локально. Сетевой запрос не выполнялся.");
+        local.source=PersonalLabel(L"Local tools",L"Локальные инструменты");
+        QuickLookup::FillSnapshot(snap,query,true,&local,now);
+        PublishNewLookup(snap,false);
+        return;
+    }
 
     const std::wstring key = ToLowerCopy(query);
     bool cachedFound = false;
