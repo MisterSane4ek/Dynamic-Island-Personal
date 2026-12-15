@@ -5,6 +5,9 @@
 - Added launch, remove, reorder, paging, a 12-item cap, and persistence through Windhawk settings.
 - Added direct Explorer file-drop pinning when the App Shelf page is selected; File Tray drag/drop behavior remains separate.
 - Added optional spring-based Cursor Follow for the top-centred island, with a DPI-aware top interaction band and work-area clamping.
+- Added a native Screen Toolkit page with region selection, active/all-monitor PNG capture, clipboard image output, Color Picker, Clean Text and local Windows OCR.
+- Added background PNG encoding so screenshot compression does not block the island's UI thread.
+- Added local arithmetic and common unit conversion support to Quick Lookup, with an immediate result row and no network request for local calculations.
 - VPN code and network integration were not changed. The existing VPN-related code is preserved as-is.
 - Windows compilation and runtime validation are still pending.
 
