@@ -26018,7 +26018,9 @@ bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstrin
             if(sources.size()<2000) sources.push_back({path,BaseNameFromPath(path)});
         }
     }
-    if(sources.empty()||sources.size()>65535||firstValidPath.empty()) return false;
+    // Do not silently create a partial archive when the bounded directory walk
+    // reaches its safety limits.
+    if(sources.empty()||sources.size()>=2000||visited>=5000||firstValidPath.empty()) return false;
 
     std::set<std::string> usedNames;
     std::vector<PersonalZipCentralEntry> central;
