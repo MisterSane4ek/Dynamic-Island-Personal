@@ -18268,6 +18268,8 @@ class Renderer {
                 DrawPersonalSectionLinks(fullRect,settings,activeTabId);
             });
 
+            if(g_universalDropOver.load(std::memory_order_relaxed))
+                DrawUniversalDropZones(fullRect);
             DrawTabPagination(fullRect, maxTabs);
 
             if (dashFadeLayer) {
@@ -18280,6 +18282,56 @@ class Renderer {
         }
 
         if (haveDashMask) target_->PopLayer(); else target_->PopAxisAlignedClip();
+    }
+
+    void DrawUniversalDropZones(D2D1_RECT_F rect) {
+        const float left=rect.left+18.0f;
+        const float right=rect.right-18.0f;
+        const float top=rect.bottom-88.0f;
+        const float height=68.0f;
+        const float gap=7.0f;
+        const float width=(right-left-gap*3.0f)*0.25f;
+        const int selected=g_universalDropZone.load(std::memory_order_relaxed);
+        const bool trayEnabled=TrayModuleEnabled();
+        const wchar_t* titles[]={
+            trayEnabled?PersonalLabel(L"File Tray",L"Файлы"):PersonalLabel(L"File Tray off",L"Файлы выключены"),
+            PersonalLabel(L"App Shelf",L"Полка"),
+            PersonalLabel(L"Clipboard",L"Буфер"),
+            PersonalLabel(L"ZIP Archive",L"ZIP-архив")
+        };
+        const wchar_t* details[]={
+            trayEnabled?PersonalLabel(L"Temporary",L"Временно"):PersonalLabel(L"Module disabled",L"Модуль выключен"),
+            PersonalLabel(L"Pin items",L"Закрепить"),
+            PersonalLabel(L"Copy file paths",L"Скопировать пути"),
+            PersonalLabel(L"Keep originals",L"Оригиналы останутся")
+        };
+        const wchar_t* heading=PersonalLabel(L"Drop files into…",L"Перетащите файлы в…");
+        if(textFormat_) {
+            target_->DrawTextW(heading,static_cast<UINT32>(wcslen(heading)),textFormat_.Get(),
+                D2D1::RectF(left,top-23.0f,right,top-2.0f),textBrush_.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        for(int i=0;i<4;++i) {
+            const float x=left+i*(width+gap);
+            const D2D1_RECT_F card=D2D1::RectF(x,top,x+width,top+height);
+            DrawCard(card,10.0f);
+            if(selected==i && (i!=0 || trayEnabled)) {
+                ComPtr<ID2D1SolidColorBrush> highlight;
+                if(SUCCEEDED(target_->CreateSolidColorBrush(
+                    WithAlpha(material_.accent,0.95f*settingsOpacity_),&highlight))&&highlight)
+                    target_->DrawRoundedRectangle(D2D1::RoundedRect(card,10.0f,10.0f),highlight.Get(),2.0f);
+            }
+            const ID2D1SolidColorBrush* labelBrush=(i==0&&!trayEnabled)?mutedBrush_.Get():textBrush_.Get();
+            if(textFormat_) {
+                target_->DrawTextW(titles[i],static_cast<UINT32>(wcslen(titles[i])),textFormat_.Get(),
+                    D2D1::RectF(card.left+8.0f,card.top+12.0f,card.right-8.0f,card.top+34.0f),
+                    const_cast<ID2D1SolidColorBrush*>(labelBrush),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            if(smallTextFormat_) {
+                target_->DrawTextW(details[i],static_cast<UINT32>(wcslen(details[i])),smallTextFormat_.Get(),
+                    D2D1::RectF(card.left+8.0f,card.top+39.0f,card.right-8.0f,card.bottom-5.0f),
+                    mutedBrush_.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
     }
 
     void DrawGameOverlay(const SharedState& state, D2D1_RECT_F rect, float unused_scale) {
