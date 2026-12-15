@@ -8,6 +8,13 @@ on:
       - 'third_party/quirc/**'
       - 'tests/quirc_amalgamation.cpp'
       - '.github/workflows/quirc-cxx-compat.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'third_party/quirc/**'
+      - 'tests/quirc_amalgamation.cpp'
+      - '.github/workflows/quirc-cxx-compat.yml'
   workflow_dispatch:
 
 jobs:
