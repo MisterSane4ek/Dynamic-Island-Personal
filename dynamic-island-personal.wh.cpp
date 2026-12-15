@@ -28283,6 +28283,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             if (hover || (GetAsyncKeyState(VK_LBUTTON)&0x8000)) hover=true;
             else g_trayDragOver=false;
         }
+        if (g_universalDropOver.load(std::memory_order_relaxed)) hover=true;
         if (!hover && !g_islandDragging && GetCapture()==hwnd &&
             !(GetAsyncKeyState(VK_LBUTTON)&0x8000)) ReleaseCapture();
         static bool previousEscapeDown = false;
