@@ -42,7 +42,9 @@ Base: GitHub `main` at 2.1.0-beta.6, commit `553eba4c748c23963d2c5fa02bcc27f2448
 | Clean Text | Implemented initial version; explicit clipboard action; runtime validation pending. |
 | Screen Recording | Not implemented; requires Windows Graphics Capture / Media Foundation implementation and validation. |
 | Universal Launcher: calculator/unit conversion | Implemented locally in existing Quick Lookup. |
-| Universal Launcher: app/file search and safe system commands | Not implemented; existing Quick Lookup preserved. |
+| Universal Launcher: application launch | Initial implementation; direct paths, PATH executables and bounded Start Menu shortcut search on submit. No per-keystroke disk scan. |
+| Universal Launcher: safe commands | Initial fixed command catalogue for Screen Toolkit, App Shelf, Quick Settings and Windows Settings URIs. Arbitrary text is never sent to cmd.exe or PowerShell. |
+| Universal Launcher: file search | Not implemented. |
 | App Shelf | Initial implementation complete; additional polish and runtime tests pending. |
 | File Tray zones / ZIP / clipboard workflow | Not started; existing File Tray preserved. |
 | Windows notifications / multiple Live Activities | Not started; screenshot status currently uses the existing notification snapshot. |
