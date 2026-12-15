@@ -24777,6 +24777,21 @@ bool PersonalSaveScreenshotPixels(HWND owner, const std::vector<BYTE>& source,
     return true;
 }
 
+void PersonalQueueScreenshotSave(HWND owner, std::vector<BYTE> source,
+                                 int sourceWidth, int sourceHeight, RECT crop) {
+    const bool started=StartBackground([owner,source=std::move(source),sourceWidth,sourceHeight,crop]() mutable {
+        if(!PersonalSaveScreenshotPixels(owner,source,sourceWidth,sourceHeight,crop)) {
+            PersonalShowToolStatus(PersonalLabel(L"Screenshot failed",L"Не удалось сохранить скриншот"),
+                PersonalLabel(L"Could not write the PNG file.",L"Не удалось записать PNG-файл."));
+        }
+    });
+    if(!started) {
+        MessageBeep(MB_ICONWARNING);
+        PersonalShowToolStatus(PersonalLabel(L"Screenshot unavailable",L"Скриншот недоступен"),
+            PersonalLabel(L"Background worker could not be started.",L"Не удалось запустить фоновую задачу."));
+    }
+}
+
 void PersonalCaptureScreen(HWND owner, bool allMonitors) {
     RECT rect{};
     if (allMonitors) {
@@ -24803,13 +24818,13 @@ void PersonalCaptureScreen(HWND owner, bool allMonitors) {
     std::vector<BYTE> pixels;
     int width = 0, height = 0;
     const bool captured = PersonalCaptureRect(rect, &pixels, &width, &height);
-    const bool saved = captured && PersonalSaveScreenshotPixels(owner, pixels, width, height,
-        RECT{0, 0, width, height});
     if (restoreIsland && IsWindow(g_hwnd)) {
         ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
         g_layoutDirty = true;
     }
-    if (!saved) {
+    if (captured) {
+        PersonalQueueScreenshotSave(g_hwnd,std::move(pixels),width,height,RECT{0,0,width,height});
+    } else {
         MessageBeep(MB_ICONWARNING);
         PersonalShowToolStatus(PersonalLabel(L"Screenshot failed", L"Не удалось сделать скриншот"),
                                PersonalLabel(L"Windows could not capture or save this display.", L"Windows не смогла захватить или сохранить экран."));
@@ -25149,6 +25164,20 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             InvalidateRect(hwnd,nullptr,FALSE);
             return 0;
         case WM_MOUSEMOVE:
+            if(state->colorMode) {
+                const POINT oldCursor=state->cursor;
+                state->cursor=POINT{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+                auto loupeRect=[&](POINT point) {
+                    const int size=9*9;
+                    const int x=std::max(8,std::min(point.x+22,state->width-size-8));
+                    const int y=std::max(8,std::min(point.y+22,state->height-size-42));
+                    return RECT{x,y,x+size+80,y+size+32};
+                };
+                RECT oldRect=loupeRect(oldCursor),newRect=loupeRect(state->cursor);
+                InvalidateRect(hwnd,&oldRect,FALSE);
+                InvalidateRect(hwnd,&newRect,FALSE);
+                return 0;
+            }
             state->cursor = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (state->selecting) {
                 state->selection = RECT{
@@ -25195,10 +25224,7 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 ReleaseCapture();
                 if (state->selection.right-state->selection.left >= 4 &&
                     state->selection.bottom-state->selection.top >= 4) {
-                    if (!PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection)) {
-                        PersonalShowToolStatus(PersonalLabel(L"Screenshot failed",L"Не удалось сохранить скриншот"),
-                                               PersonalLabel(L"Could not write the PNG file.",L"Не удалось записать PNG-файл."));
-                    }
+                    PersonalQueueScreenshotSave(g_hwnd,std::move(state->pixels),state->width,state->height,state->selection);
                     DestroyWindow(hwnd);
                 } else {
                     InvalidateRect(hwnd,nullptr,FALSE);
@@ -25218,9 +25244,8 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                         int cropWidth=0,cropHeight=0;
                         if(PersonalCropPixels(state->pixels,state->width,state->height,state->selection,&crop,&cropWidth,&cropHeight))
                             PersonalRunOcr(g_hwnd,std::move(crop),cropWidth,cropHeight);
-                    } else if (!PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection)) {
-                        PersonalShowToolStatus(PersonalLabel(L"Screenshot failed",L"Не удалось сохранить скриншот"),
-                                               PersonalLabel(L"Could not write the PNG file.",L"Не удалось записать PNG-файл."));
+                    } else {
+                        PersonalQueueScreenshotSave(g_hwnd,std::move(state->pixels),state->width,state->height,state->selection);
                     }
                     DestroyWindow(hwnd);
                 }
