@@ -26167,105 +26167,153 @@ class TrayDropTarget final : public IDropTarget {
         return static_cast<ULONG>(r);
     }
 
-    STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
+    STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL point, DWORD* effect) override {
         accept_ = false;
         realFiles_ = false;
         appShelfDrop_ = false;
+        universalDrop_ = false;
         if (!g_trayInternalDrag.load() && data) {
-            // Explorer files can target App Shelf while it is selected. Browser
-            // virtual files, links and text continue to use File Tray only.
-            const bool acceptable = TrayDataAcceptable(data, &realFiles_);
-            const bool appShelfSelected = PersonalCurrentPage(GetSettingsCopy()) == 15;
-            appShelfDrop_ = acceptable && realFiles_ && appShelfSelected;
-            accept_ = acceptable && (appShelfDrop_ || TrayModuleEnabled());
+            const bool acceptable=TrayDataAcceptable(data,&realFiles_);
+            universalDrop_=acceptable&&realFiles_;
+            accept_=acceptable&&(universalDrop_||TrayModuleEnabled());
         }
-
-        if (accept_) {
-            if(appShelfDrop_) {
-                PersonalSelectPage(15,false);
-                g_appShelfDragOver = true;
+        if(accept_) {
+            if(universalDrop_) {
+                g_universalDropOver=true;
+                g_universalDropZone=DropZoneAt(point);
+                g_trayDragOver=false;
+                g_appShelfDragOver=false;
             } else {
                 PersonalSelectPage(4,false);
-                tab_ = FileTrayTabIndex(GetSettingsCopy());
-                g_trayDragOver = true;
+                tab_=FileTrayTabIndex(GetSettingsCopy());
+                g_trayDragOver=true;
             }
-            g_clickExpanded = true;
-            g_layoutDirty = true;
+            g_clickExpanded=true;
+            g_layoutDirty=true;
             TriggerNudge();
         }
-        if (effect) {
-            *effect = accept_ ? PickEffect(*effect) : DROPEFFECT_NONE;
+        if(effect) {
+            const bool zoneReady=!universalDrop_||g_universalDropZone.load()>=0;
+            *effect=(accept_&&zoneReady)?PickEffect(*effect):DROPEFFECT_NONE;
         }
         return S_OK;
     }
 
-    STDMETHODIMP DragOver(DWORD, POINTL, DWORD* effect) override {
-        if (accept_ && !appShelfDrop_ && tab_ >= 0) {
-            if(g_personalSection.load()!=8 || g_personalToolsPage.load()!=4) PersonalSelectPage(4,false);
+    STDMETHODIMP DragOver(DWORD, POINTL point, DWORD* effect) override {
+        if(accept_&&universalDrop_) {
+            const int zone=DropZoneAt(point);
+            const int previous=g_universalDropZone.exchange(zone);
+            if(previous!=zone) { g_layoutDirty=true; TriggerNudge(); }
+        } else if(accept_&&tab_>=0) {
+            if(g_personalSection.load()!=8||g_personalToolsPage.load()!=4) PersonalSelectPage(4,false);
         }
-        if (effect) {
-            *effect = accept_ ? PickEffect(*effect) : DROPEFFECT_NONE;
+        if(effect) {
+            const bool zoneReady=!universalDrop_||g_universalDropZone.load()>=0;
+            *effect=(accept_&&zoneReady)?PickEffect(*effect):DROPEFFECT_NONE;
         }
         return S_OK;
     }
 
     STDMETHODIMP DragLeave() override {
-        accept_ = false;
-        realFiles_ = false;
-        g_trayDragOver = false;
-        g_appShelfDragOver = false;
-        appShelfDrop_ = false;
-        g_layoutDirty = true;
+        accept_=false;
+        realFiles_=false;
+        g_trayDragOver=false;
+        g_appShelfDragOver=false;
+        g_universalDropOver=false;
+        g_universalDropZone=-1;
+        appShelfDrop_=false;
+        universalDrop_=false;
+        g_layoutDirty=true;
         return S_OK;
     }
 
-    STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
+    STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL point, DWORD* effect) override {
         std::vector<std::wstring> paths;
         std::wstring text;
-        bool gotFiles = false;
-        bool gotText = false;
-
-        if (accept_ && data) {
-            gotFiles = ExtractDropPaths(data, &paths);               // Explorer
-            if (!gotFiles) {
+        bool gotFiles=false,gotText=false,handled=false;
+        if(accept_&&data) {
+            gotFiles=ExtractDropPaths(data,&paths);
+            if(!gotFiles) {
                 paths.clear();
-                gotFiles = ExtractVirtualFilePaths(data, &paths);    // browser images
+                gotFiles=ExtractVirtualFilePaths(data,&paths);
             }
-            if (!gotFiles) {
-                gotText = ExtractDropText(data, &text);              // links / text
-            }
+            if(!gotFiles) gotText=ExtractDropText(data,&text);
         }
-        accept_ = false;
 
-        if (gotFiles || gotText) {
-            if (gotFiles && appShelfDrop_) {
+        if(gotFiles&&universalDrop_) {
+            const int zone=DropZoneAt(point);
+            g_universalDropZone=zone;
+            if(zone==0&&TrayModuleEnabled()) {
+                AddPathsToFileTray(paths);
+                PersonalSelectPage(4);
+                handled=true;
+            } else if(zone==1) {
                 PersonalAppShelfAddPaths(paths);
                 PersonalSelectPage(15);
-            } else if (gotFiles) {
-                AddPathsToFileTray(paths);
-                if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
-            } else {
-                AddTextToFileTray(text);
-                SaveFileTray();
-                if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
+                handled=true;
+            } else if(zone==2) {
+                const bool copied=PersonalCopyPathsToClipboard(paths);
+                PersonalShowToolStatus(copied?PersonalLabel(L"Files copied",L"Файлы скопированы")
+                                             :PersonalLabel(L"Clipboard unavailable",L"Буфер обмена недоступен"),
+                    copied?PersonalLabel(L"File paths are now in the Windows clipboard.",L"Пути файлов помещены в буфер обмена Windows.")
+                          :PersonalLabel(L"Windows did not accept the file list.",L"Windows не приняла список файлов."));
+                handled=copied;
+            } else if(zone==3) {
+                PersonalQueueZipArchive(std::move(paths));
+                handled=true;
             }
-            g_clickExpanded = true;
-            g_layoutDirty = true;
-            TriggerNudge();
-            if (effect) *effect = PickEffect(*effect);
-        } else if (effect) {
-            *effect = DROPEFFECT_NONE;
+        } else if(gotFiles) {
+            AddPathsToFileTray(paths);
+            if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
+            handled=true;
+        } else if(gotText) {
+            AddTextToFileTray(text);
+            SaveFileTray();
+            if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
+            handled=true;
         }
-        realFiles_ = false;
-        g_trayDragOver = false;
-        g_appShelfDragOver = false;
-        appShelfDrop_ = false;
+
+        accept_=false;
+        if(handled) {
+            g_clickExpanded=true;
+            g_layoutDirty=true;
+            TriggerNudge();
+            if(effect) *effect=PickEffect(*effect);
+        } else if(effect) {
+            *effect=DROPEFFECT_NONE;
+        }
+        realFiles_=false;
+        g_trayDragOver=false;
+        g_appShelfDragOver=false;
+        g_universalDropOver=false;
+        g_universalDropZone=-1;
+        appShelfDrop_=false;
+        universalDrop_=false;
         return S_OK;
     }
 
    private:
-    // Real files are never "moved" (the source would delete them); browser
-    // content has nothing to delete, so any effect is fine there.
+    int DropZoneAt(POINTL screenPoint) const {
+        if(!g_hwnd||!IsWindowVisible(g_hwnd)) return -1;
+        POINT point{screenPoint.x,screenPoint.y};
+        if(!ScreenToClient(g_hwnd,&point)) return -1;
+        RECT client{};
+        if(!GetClientRect(g_hwnd,&client)) return -1;
+        const float width=static_cast<float>(client.right-client.left)-36.0f;
+        const float tileWidth=(width-21.0f)*0.25f;
+        if(width<=0.0f||tileWidth<=0.0f) return -1;
+        if(point.y<client.bottom-88||point.y>client.bottom-20) return -1;
+        const float relativeX=static_cast<float>(point.x-client.left)-18.0f;
+        if(relativeX<0.0f||relativeX>=width) return -1;
+        const float slotWidth=tileWidth+7.0f;
+        const int zone=static_cast<int>(relativeX/slotWidth);
+        if(zone<0||zone>=4) return -1;
+        if(relativeX-zone*slotWidth>tileWidth) return -1;
+        if(zone==0&&!TrayModuleEnabled()) return -1;
+        return zone;
+    }
+
+    // Real files are copied, never moved; virtual browser content stays in File Tray.
     DWORD PickEffect(DWORD allowed) const {
         return realFiles_ ? PickTrayDropEffect(allowed) : PickTrayDropEffectAny(allowed);
     }
@@ -26274,6 +26322,7 @@ class TrayDropTarget final : public IDropTarget {
     bool accept_ = false;
     bool realFiles_ = false;
     bool appShelfDrop_ = false;
+    bool universalDrop_ = false;
     int tab_ = -1;
 };
 
