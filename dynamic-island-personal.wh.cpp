@@ -531,7 +531,7 @@ We love community contributions! To ensure high-quality updates, please follow t
       - sunday: Sunday
   - QuickLookup: false
     $name: Quick Lookup (hotkey)
-    $description: "Press the Quick Lookup hotkey (Shortcuts tab) to open a search box on the island. Type a word or short phrase and press Enter, or pick your clipboard text or a recent lookup. Nothing is sent anywhere until you submit a search; searches go to en.wiktionary.org and en.wikipedia.org (and api.dictionaryapi.dev as a backup dictionary). Recent lookups are kept in memory only and cleared when the mod restarts."
+    $description: "Press the Quick Lookup hotkey (Shortcuts tab) to open the island search box. It supports dictionary lookups, Wikipedia summaries, local arithmetic and local unit conversions. Arithmetic and unit conversions are calculated on-device without a network request. Dictionary and encyclopedia searches are sent only after you submit a word or phrase. Clipboard text is read only when you open the panel; recent searches stay in memory only."
   - FileTrayModule: false
     $name: File Tray (drag & drop shelf)
     $description: Adds a File Tray card to the scroll loop. Drag files onto the island to park them there, then click to open one, or use the right-click menu to clear the shelf. Files are only referenced, never copied or moved.
@@ -22982,7 +22982,7 @@ class Renderer {
                                      D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         DWRITE_TEXT_METRICS tm{};
         if (ui.text.empty()) {
-            auto hint = MakeLineLayout(Loc(L"Search a word or phrase"), textFormat_.Get(), 4096.0f, &tm);
+            auto hint = MakeLineLayout(PersonalLabel(L"Search, calculate or convert units",L"Поиск, вычисления и конвертация единиц"), textFormat_.Get(), 4096.0f, &tm);
             if (hint) {
                 mutedBrush_->SetOpacity(0.50f);
                 target_->DrawTextLayout(D2D1::Point2F(areaLeft + 6.0f, midY - tm.height * 0.5f),
@@ -23031,7 +23031,8 @@ class Renderer {
 
         if (rows.empty()) {
             DWRITE_TEXT_METRICS tm{};
-            auto hint = MakeLineLayout(Loc(L"Type a word or phrase, then press Enter"),
+            auto hint = MakeLineLayout(PersonalLabel(L"Type a word, expression or unit conversion, then press Enter",
+                                                     L"Введите слово, выражение или перевод единиц и нажмите Enter"),
                                        smallTextFormat_.Get(), right - left - 8.0f, &tm, true);
             if (hint) {
                 mutedBrush_->SetOpacity(0.60f);
@@ -24893,6 +24894,33 @@ void PersonalRunOcr(HWND owner, std::vector<BYTE> pixels, int width, int height)
             using namespace winrt::Windows::Media::Ocr;
             using namespace winrt::Windows::Storage::Streams;
 
+            OcrEngine engine=OcrEngine::TryCreateFromUserProfileLanguages();
+            if (!engine) {
+                PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+                    PersonalLabel(L"Install a Windows OCR language pack in Language settings.",L"Установите языковой пакет OCR в настройках языка Windows."));
+                winrt::uninit_apartment();
+                return;
+            }
+            const int maxDimension=engine.MaxImageDimension();
+            if(maxDimension>0 && (width>maxDimension || height>maxDimension)) {
+                const double scale=std::min(static_cast<double>(maxDimension)/width,
+                                            static_cast<double>(maxDimension)/height);
+                const int resizedWidth=std::max(1,static_cast<int>(std::lround(width*scale)));
+                const int resizedHeight=std::max(1,static_cast<int>(std::lround(height*scale)));
+                std::vector<BYTE> resized(static_cast<size_t>(resizedWidth)*resizedHeight*4);
+                for(int y=0;y<resizedHeight;++y) {
+                    const int sourceY=std::min(height-1,static_cast<int>(y/scale));
+                    for(int x=0;x<resizedWidth;++x) {
+                        const int sourceX=std::min(width-1,static_cast<int>(x/scale));
+                        const size_t sourceOffset=(static_cast<size_t>(sourceY)*width+sourceX)*4;
+                        const size_t targetOffset=(static_cast<size_t>(y)*resizedWidth+x)*4;
+                        memcpy(resized.data()+targetOffset,pixels.data()+sourceOffset,4);
+                    }
+                }
+                pixels.swap(resized);
+                width=resizedWidth;
+                height=resizedHeight;
+            }
             DataWriter writer;
             writer.WriteBytes(winrt::array_view<const uint8_t>(
                 reinterpret_cast<const uint8_t*>(pixels.data()),
@@ -24901,13 +24929,6 @@ void PersonalRunOcr(HWND owner, std::vector<BYTE> pixels, int width, int height)
             SoftwareBitmap bitmap(BitmapPixelFormat::Bgra8,width,height,BitmapAlphaMode::Ignore);
             bitmap.CopyFromBuffer(buffer);
 
-            OcrEngine engine=OcrEngine::TryCreateFromUserProfileLanguages();
-            if (!engine) {
-                PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
-                    PersonalLabel(L"Install a Windows OCR language pack in Language settings.",L"Установите языковой пакет OCR в настройках языка Windows."));
-                winrt::uninit_apartment();
-                return;
-            }
             OcrResult result=engine.RecognizeAsync(bitmap).get();
             std::wstring text=result.Text().c_str();
             bitmap.Close();
