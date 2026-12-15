@@ -26067,14 +26067,16 @@ bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstrin
             CloseHandle(input); ok=false; break;
         }
         uint32_t crc=0xFFFFFFFFu;
+        uint64_t crcBytes=0;
         for(;;) {
             DWORD read=0;
             if(!ReadFile(input,buffer.data(),static_cast<DWORD>(buffer.size()),&read,nullptr)) { ok=false; break; }
             if(!read) break;
             crc=PersonalZipCrc32(buffer.data(),read,crc);
+            crcBytes+=read;
         }
         crc^=0xFFFFFFFFu;
-        if(!ok) { CloseHandle(input); break; }
+        if(!ok||crcBytes!=static_cast<uint64_t>(fileSize.QuadPart)) { CloseHandle(input); ok=false; break; }
         LARGE_INTEGER zero{};
         if(!SetFilePointerEx(input,zero,nullptr,FILE_BEGIN)) {
             CloseHandle(input); ok=false; break;
@@ -26096,14 +26098,16 @@ bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstrin
            !PersonalZipWrite(archive,uniqueName.data(),uniqueName.size())) {
             CloseHandle(input); ok=false; break;
         }
+        uint64_t copiedBytes=0;
         for(;;) {
             DWORD read=0;
             if(!ReadFile(input,buffer.data(),static_cast<DWORD>(buffer.size()),&read,nullptr)) { ok=false; break; }
             if(!read) break;
             if(!PersonalZipWrite(archive,buffer.data(),read)) { ok=false; break; }
+            copiedBytes+=read;
         }
         CloseHandle(input);
-        if(!ok) break;
+        if(!ok||copiedBytes!=static_cast<uint64_t>(fileSize.QuadPart)) { ok=false; break; }
         PersonalZipCentralEntry entry{};
         entry.name=uniqueName;
         entry.header.modTime=dosTime;
