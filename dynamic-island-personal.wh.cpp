@@ -1981,8 +1981,10 @@ std::atomic<int> g_hoveredFileTrayAction = -1;  // -2 = bin, -3 = paste, -4 = pr
 std::atomic<int> g_fileTrayScroll{0};           // index of the first visible row (newest-first order)
 std::atomic<bool> g_fileTrayPagerOn{true};      // Modules.FileTrayNavigation: pager shown
 std::atomic<bool> g_fileTrayWheelOn{false};     // Modules.FileTrayNavigation: wheel scroll + scrollbar
-std::atomic<bool> g_trayDragOver{false};      // a file drag from outside is hovering the island
-std::atomic<bool> g_appShelfDragOver{false};   // a real file drag is targeting the persistent App Shelf
+std::atomic<bool> g_trayDragOver{false};      // a virtual-file/text drag from outside is hovering the island
+std::atomic<bool> g_appShelfDragOver{false};   // legacy App Shelf drag state
+std::atomic<bool> g_universalDropOver{false};  // real files are hovering the four-zone drop surface
+std::atomic<int> g_universalDropZone{-1};      // 0 File Tray, 1 App Shelf, 2 Clipboard, 3 ZIP
 std::atomic<bool> g_trayInternalDrag{false};  // a drag that started from the tray itself is running
 std::atomic<int> g_tabEdgeBump{0};            // +1 / -1: wheel or swipe pushed past the last / first tab
 std::atomic<double> g_tabLastPaintAt{0.0};    // last time the tab view painted a moving frame
