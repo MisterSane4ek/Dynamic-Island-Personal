@@ -8,6 +8,7 @@
 - Added a native Screen Toolkit page with region selection, active/all-monitor PNG capture, clipboard image output, Color Picker, Clean Text and local Windows OCR.
 - Added background PNG encoding so screenshot compression does not block the island's UI thread.
 - Added local arithmetic and common unit conversion support to Quick Lookup, with an immediate result row and no network request for local calculations.
+- Extended Quick Lookup with direct application launching from PATH / Start Menu and a fixed safe command catalogue for Screen Toolkit, App Shelf and Windows Settings. No arbitrary text is passed to a command interpreter.
 - VPN code and network integration were not changed. The existing VPN-related code is preserved as-is.
 - Windows compilation and runtime validation are still pending.
 
