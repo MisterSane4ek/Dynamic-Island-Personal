@@ -25991,6 +25991,9 @@ struct PersonalZipEndRecord {
     uint16_t commentLength=0;
 };
 #pragma pack(pop)
+static_assert(sizeof(PersonalZipLocalHeader)==30,"ZIP local header layout must be 30 bytes");
+static_assert(sizeof(PersonalZipCentralHeader)==46,"ZIP central header layout must be 46 bytes");
+static_assert(sizeof(PersonalZipEndRecord)==22,"ZIP end record layout must be 22 bytes");
 
 struct PersonalZipCentralEntry {
     PersonalZipCentralHeader header;
@@ -26001,21 +26004,25 @@ bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstrin
     if(paths.empty()||!outputPath) return false;
     std::vector<PersonalZipSource> sources;
     size_t visited=0;
+    std::wstring firstValidPath;
     for(const auto& path:paths) {
         const DWORD attributes=GetFileAttributesW(path.c_str());
         if(attributes==INVALID_FILE_ATTRIBUTES) continue;
+        if(firstValidPath.empty()) firstValidPath=path;
         if(attributes&FILE_ATTRIBUTE_DIRECTORY) {
-            PersonalZipCollectDirectory(path,BaseNameFromPath(path)+L"/",&sources,&visited);
+            std::wstring root=path;
+            while(root.size()>3&&(root.back()==L'\\'||root.back()==L'/')) root.pop_back();
+            PersonalZipCollectDirectory(root,BaseNameFromPath(root)+L"/",&sources,&visited);
         } else {
             if(sources.size()<2000) sources.push_back({path,BaseNameFromPath(path)});
         }
     }
-    if(sources.empty()||sources.size()>65535) return false;
+    if(sources.empty()||sources.size()>65535||firstValidPath.empty()) return false;
 
     std::set<std::string> usedNames;
     std::vector<PersonalZipCentralEntry> central;
     central.reserve(sources.size());
-    std::wstring parent=paths.front();
+    std::wstring parent=firstValidPath;
     const size_t slash=parent.find_last_of(L"\\/");
     parent=slash==std::wstring::npos?L".":parent.substr(0,slash);
     SYSTEMTIME now{};
@@ -26067,7 +26074,10 @@ bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstrin
         }
         crc^=0xFFFFFFFFu;
         if(!ok) { CloseHandle(input); break; }
-        LARGE_INTEGER zero{}; SetFilePointerEx(input,zero,nullptr,FILE_BEGIN);
+        LARGE_INTEGER zero{};
+        if(!SetFilePointerEx(input,zero,nullptr,FILE_BEGIN)) {
+            CloseHandle(input); ok=false; break;
+        }
         FILETIME created{},accessed{},written{},localWritten{};
         WORD dosTime=0,dosDate=0x0021;
         if(GetFileTime(input,&created,&accessed,&written)&&FileTimeToLocalFileTime(&written,&localWritten))
