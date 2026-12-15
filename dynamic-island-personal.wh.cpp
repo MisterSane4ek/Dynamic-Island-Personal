@@ -8021,7 +8021,7 @@ std::wstring NormalizePart(const std::wstring& in) {
     out.reserve(in.size());
     bool pendingSpace = false;
     for (wchar_t ch : in) {
-        if (iswspace(ch) || ch == L'|') {
+        if (std::iswspace(ch) || ch == L'|') {
             pendingSpace = !out.empty();
             continue;
         }
@@ -10424,10 +10424,10 @@ private:
             return value;
         }
         if(position_>=text_.size()) { failed_=true; return 0.0; }
-        if(iswalpha(text_[position_])) {
+        if(std::iswalpha(text_[position_])) {
             std::wstring name;
-            while(position_<text_.size() && (iswalpha(text_[position_]) || text_[position_]==L'_'))
-                name.push_back(static_cast<wchar_t>(towlower(text_[position_++])));
+            while(position_<text_.size() && (std::iswalpha(text_[position_]) || text_[position_]==L'_'))
+                name.push_back(static_cast<wchar_t>(std::towlower(text_[position_++])));
             if(name==L"pi") return 3.14159265358979323846;
             if(name==L"e") return 2.71828182845904523536;
             if(!Consume(L'(')) { failed_=true; return 0.0; }
@@ -10476,13 +10476,13 @@ std::wstring LocalNormalizeUnit(std::wstring value) {
     value=ToLowerCopy(LocalTrim(value));
     std::replace(value.begin(),value.end(),L'ё',L'е');
     value.erase(std::remove_if(value.begin(),value.end(),[](wchar_t ch) {
-        return iswspace(ch) || ch==L'.' || ch==L',';
+        return std::iswspace(ch) || ch==L'.' || ch==L',';
     }),value.end());
     if(value==L"км"||value==L"километр"||value==L"километра"||value==L"километров"||value==L"km"||value==L"kilometer"||value==L"kilometers") return L"km";
     if(value==L"м"||value==L"метр"||value==L"метра"||value==L"метров"||value==L"m"||value==L"meter"||value==L"meters") return L"m";
     if(value==L"см"||value==L"сантиметр"||value==L"сантиметра"||value==L"сантиметров"||value==L"cm"||value==L"centimeter"||value==L"centimeters") return L"cm";
     if(value==L"мм"||value==L"миллиметр"||value==L"миллиметра"||value==L"миллиметров"||value==L"mm"||value==L"millimeter"||value==L"millimeters") return L"mm";
-    if(value==L"миля"||value==L"мили"||value==L"миль"||value==L"mile"||value==L"miles"||value==L"mi"||value==L"милю") return L"mi";
+    if(value==L"миля"||value==L"мили"||value==L"миль"||value==L"милях"||value==L"mile"||value==L"miles"||value==L"mi"||value==L"милю") return L"mi";
     if(value==L"фут"||value==L"фута"||value==L"футов"||value==L"foot"||value==L"feet"||value==L"ft") return L"ft";
     if(value==L"дюйм"||value==L"дюйма"||value==L"дюймов"||value==L"inch"||value==L"inches"||value==L"in") return L"in";
     if(value==L"ярд"||value==L"ярда"||value==L"ярдов"||value==L"yard"||value==L"yards"||value==L"yd") return L"yd";
@@ -10492,7 +10492,7 @@ std::wstring LocalNormalizeUnit(std::wstring value) {
     if(value==L"фунт"||value==L"фунта"||value==L"фунтов"||value==L"lb"||value==L"lbs"||value==L"pound"||value==L"pounds") return L"lb";
     if(value==L"унция"||value==L"унции"||value==L"унций"||value==L"oz"||value==L"ounce"||value==L"ounces") return L"oz";
     if(value==L"градус"||value==L"градуса"||value==L"градусов"||value==L"цельсия"||value==L"цельсий"||value==L"celsius"||value==L"°c"||value==L"c"||value==L"degrees") return L"c";
-    if(value==L"фаренгейт"||value==L"фаренгейта"||value==L"фаренгейтов"||value==L"fahrenheit"||value==L"°f"||value==L"f") return L"f";
+    if(value==L"фаренгейт"||value==L"фаренгейта"||value==L"фаренгейтов"||value==L"фаренгейтах"||value==L"fahrenheit"||value==L"°f"||value==L"f") return L"f";
     if(value==L"кельвин"||value==L"кельвина"||value==L"кельвинов"||value==L"kelvin"||value==L"k") return L"k";
     if(value==L"л"||value==L"литр"||value==L"литра"||value==L"литров"||value==L"l"||value==L"liter"||value==L"liters") return L"l";
     if(value==L"мл"||value==L"миллилитр"||value==L"миллилитра"||value==L"миллилитров"||value==L"ml"||value==L"milliliter"||value==L"milliliters") return L"ml";
@@ -10534,11 +10534,14 @@ bool LocalGetUnitDefinition(const std::wstring& raw, LocalUnitDefinition* out) {
 
 bool LocalTryUnitConversion(const std::wstring& query, std::wstring* valueText, std::wstring* detailText) {
     if(!valueText||!detailText) return false;
-    const wchar_t* begin=query.c_str();
+    std::wstring normalized=query;
+    for(size_t i=1;i+1<normalized.size();++i)
+        if(normalized[i]==L',' && std::iswdigit(normalized[i-1]) && std::iswdigit(normalized[i+1])) normalized[i]=L'.';
+    const wchar_t* begin=normalized.c_str();
     wchar_t* numberEnd=nullptr;
     const double value=std::wcstod(begin,&numberEnd);
     if(numberEnd==begin || !std::isfinite(value)) return false;
-    std::wstring remainder=LocalTrim(numberEnd);
+    std::wstring remainder=CollapseWhitespace(LocalTrim(numberEnd));
     size_t split=remainder.find(L" в ");
     size_t delimiterLength=3;
     if(split==std::wstring::npos) { split=remainder.find(L" to "); delimiterLength=4; }
@@ -10559,13 +10562,15 @@ bool LocalTryUnitConversion(const std::wstring& query, std::wstring* valueText, 
 bool LocalTryEvaluateQuery(const std::wstring& query, std::wstring* valueText, std::wstring* detailText) {
     if(!valueText||!detailText) return false;
     if(LocalTryUnitConversion(query,valueText,detailText)) return true;
-    const std::wstring expression=LocalTrim(query);
+    std::wstring expression=LocalTrim(query);
+    for(size_t i=1;i+1<expression.size();++i)
+        if(expression[i]==L',' && std::iswdigit(expression[i-1]) && std::iswdigit(expression[i+1])) expression[i]=L'.';
     if(expression.empty() || expression.size()>96) return false;
     // Do not interpret ordinary words as commands: only numeric expressions and
     // the small, explicit math-function grammar are accepted.
     bool hasDigit=false,hasOperator=false;
     for(wchar_t ch:expression) {
-        if(iswdigit(ch)) hasDigit=true;
+        if(std::iswdigit(ch)) hasDigit=true;
         if(ch==L'+'||ch==L'-'||ch==L'*'||ch==L'/'||ch==L'%'||ch==L'^'||ch==L'('||ch==L')') hasOperator=true;
     }
     if(!hasDigit || !hasOperator) return false;
@@ -10721,7 +10726,7 @@ std::wstring CollapseWhitespace(const std::wstring& in, size_t maxChars = std::w
     std::wstring out;
     bool pendingSpace = false;
     for (wchar_t ch : in) {
-        if (iswspace(ch) || ch == 0x00A0 || ch == L'\0') {
+        if (std::iswspace(ch) || ch == 0x00A0 || ch == L'\0') {
             pendingSpace = !out.empty();
             continue;
         }
@@ -11484,9 +11489,13 @@ void SubmitLookup(const std::wstring& rawText) {
         QuickLookup::Result local;
         local.title=localValue;
         local.subtitle=localDetail;
-        local.body=PersonalLabel(L"Calculated locally. No network request was made.",L"Вычислено локально. Сетевой запрос не выполнялся.");
+        local.body=localDetail;
         local.source=PersonalLabel(L"Local tools",L"Локальные инструменты");
         QuickLookup::FillSnapshot(snap,query,true,&local,now);
+        {
+            std::lock_guard lock(g_stateMutex);
+            QuickLookup::PushRecentLocked(g_state,query,local);
+        }
         PublishNewLookup(snap,false);
         return;
     }
