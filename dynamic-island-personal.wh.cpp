@@ -732,6 +732,13 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
+#if __has_include(<winrt/Windows.Graphics.Imaging.h>) && __has_include(<winrt/Windows.Media.Ocr.h>)
+#define DYNAMIC_ISLAND_HAS_LOCAL_OCR 1
+#include <winrt/Windows.Graphics.Imaging.h>
+#include <winrt/Windows.Media.Ocr.h>
+#else
+#define DYNAMIC_ISLAND_HAS_LOCAL_OCR 0
+#endif
 #if __has_include(<winrt/Windows.UI.Notifications.Management.h>) && \
     __has_include(<winrt/Windows.UI.Notifications.h>)
 #define DYNAMIC_ISLAND_HAS_USER_NOTIFICATION_LISTENER 1
@@ -17533,7 +17540,9 @@ class Renderer {
             toolTile(0,1,PersonalLabel(L"Full screenshot",L"Весь экран"),PersonalLabel(L"Active / all monitors",L"Монитор / все мониторы"));
             toolTile(1,0,PersonalLabel(L"Color Picker",L"Пипетка"),PersonalLabel(L"HEX · RGB · HSL",L"HEX · RGB · HSL"));
             toolTile(1,1,PersonalLabel(L"Clean Text",L"Очистка текста"),PersonalLabel(L"Normalize clipboard text",L"Очистить текст буфера"));
-            line(PersonalLabel(L"Local processing · no upload",L"Локальная обработка · без отправки"),left+8,top+133,right-left-16);
+            toolTile(2,0,PersonalLabel(L"OCR",L"OCR"),PersonalLabel(L"Select area or full screen",L"Область или весь экран"));
+            toolTile(2,1,PersonalLabel(L"Open captures",L"Папка снимков"),PersonalLabel(L"Open saved screenshots",L"Открыть сохранённые снимки"));
+            line(PersonalLabel(L"Local processing · no upload",L"Локальная обработка · без отправки"),left+8,top+180,right-left-16);
         } else if(page==15) {
             line(PersonalLabel(L"App Shelf",L"Полка приложений"),left,top+5,right-left,true);
             const float buttonGap = 8.0f;
@@ -24310,6 +24319,7 @@ struct ScreenCaptureOverlayState {
     RECT selection{};
     bool selecting = false;
     bool colorMode = false;
+    bool ocrMode = false;
     bool restoreIsland = false;
 };
 static ScreenCaptureOverlayState* g_screenCaptureOverlay = nullptr;
@@ -24583,6 +24593,116 @@ void PersonalCleanClipboardText(HWND owner) {
                            std::to_wstring(clean.size()) + L" characters · copied to clipboard");
 }
 
+
+bool PersonalCropPixels(const std::vector<BYTE>& source, int sourceWidth, int sourceHeight,
+                        RECT crop, std::vector<BYTE>* output, int* outputWidth, int* outputHeight) {
+    if (!output || !outputWidth || !outputHeight || sourceWidth <= 0 || sourceHeight <= 0) return false;
+    crop.left = std::max<LONG>(0, std::min<LONG>(crop.left, sourceWidth));
+    crop.right = std::max<LONG>(0, std::min<LONG>(crop.right, sourceWidth));
+    crop.top = std::max<LONG>(0, std::min<LONG>(crop.top, sourceHeight));
+    crop.bottom = std::max<LONG>(0, std::min<LONG>(crop.bottom, sourceHeight));
+    if (crop.right <= crop.left || crop.bottom <= crop.top) return false;
+    const int width = crop.right-crop.left, height = crop.bottom-crop.top;
+    const size_t sourceStride = static_cast<size_t>(sourceWidth)*4;
+    const size_t targetStride = static_cast<size_t>(width)*4;
+    if (source.size() != sourceStride*static_cast<size_t>(sourceHeight)) return false;
+    output->resize(targetStride*static_cast<size_t>(height));
+    for (int y=0;y<height;++y) {
+        memcpy(output->data()+static_cast<size_t>(y)*targetStride,
+               source.data()+static_cast<size_t>(crop.top+y)*sourceStride+static_cast<size_t>(crop.left)*4,
+               targetStride);
+    }
+    *outputWidth=width; *outputHeight=height;
+    return true;
+}
+
+void PersonalRunOcr(HWND owner, std::vector<BYTE> pixels, int width, int height) {
+#if DYNAMIC_ISLAND_HAS_LOCAL_OCR
+    if (pixels.empty() || width<=0 || height<=0) return;
+    const bool started=StartBackground([owner,pixels=std::move(pixels),width,height]() mutable {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            using namespace winrt::Windows::Graphics::Imaging;
+            using namespace winrt::Windows::Media::Ocr;
+            using namespace winrt::Windows::Storage::Streams;
+
+            DataWriter writer;
+            writer.WriteBytes(winrt::array_view<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(pixels.data()),
+                reinterpret_cast<const uint8_t*>(pixels.data()+pixels.size())));
+            IBuffer buffer=writer.DetachBuffer();
+            SoftwareBitmap bitmap(BitmapPixelFormat::Bgra8,width,height,BitmapAlphaMode::Ignore);
+            bitmap.CopyFromBuffer(buffer);
+
+            OcrEngine engine=OcrEngine::TryCreateFromUserProfileLanguages();
+            if (!engine) {
+                PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+                    PersonalLabel(L"Install a Windows OCR language pack in Language settings.",L"Установите языковой пакет OCR в настройках языка Windows."));
+                winrt::uninit_apartment();
+                return;
+            }
+            OcrResult result=engine.RecognizeAsync(bitmap).get();
+            std::wstring text=result.Text().c_str();
+            bitmap.Close();
+            winrt::uninit_apartment();
+            if (text.empty()) {
+                PersonalShowToolStatus(PersonalLabel(L"No text found",L"Текст не найден"),
+                    PersonalLabel(L"Try a larger or sharper selection.",L"Попробуйте выбрать область больше или чётче."));
+                return;
+            }
+            CopyTextToClipboard(owner,text);
+            PersonalShowToolStatus(PersonalLabel(L"OCR complete",L"OCR завершён"),
+                std::to_wstring(text.size())+L" characters · copied to clipboard");
+        } catch (const winrt::hresult_error& error) {
+            try { winrt::uninit_apartment(); } catch (...) {}
+            PersonalShowToolStatus(PersonalLabel(L"OCR failed",L"Ошибка OCR"),
+                std::wstring(error.message().c_str()));
+        } catch (...) {
+            try { winrt::uninit_apartment(); } catch (...) {}
+            PersonalShowToolStatus(PersonalLabel(L"OCR failed",L"Ошибка OCR"),
+                PersonalLabel(L"Windows OCR could not process this image.",L"Windows OCR не смог обработать изображение."));
+        }
+    });
+    if (!started) PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+        PersonalLabel(L"Background worker could not be started.",L"Не удалось запустить фоновую задачу."));
+#else
+    (void)owner; (void)pixels; (void)width; (void)height;
+    PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+        PersonalLabel(L"This Windows SDK does not provide the OCR headers.",L"В используемом Windows SDK отсутствуют заголовки OCR."));
+#endif
+}
+
+void PersonalStartOcr(HWND owner, bool wholeScreen) {
+    if (!wholeScreen) {
+        if (!PersonalStartScreenOverlay(owner,false,true)) {
+            MessageBeep(MB_ICONWARNING);
+            PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+                PersonalLabel(L"Could not open the selection overlay.",L"Не удалось открыть окно выделения."));
+        }
+        return;
+    }
+    RECT rect{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};
+    rect.right=rect.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    rect.bottom=rect.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const bool restoreIsland=g_hwnd&&IsWindowVisible(g_hwnd)&&!g_manuallyHidden.load()&&!g_autoHiddenParked.load();
+    if(restoreIsland){ShowWindow(g_hwnd,SW_HIDE);DwmFlush();}
+    std::vector<BYTE> pixels; int width=0,height=0;
+    const bool captured=PersonalCaptureRect(rect,&pixels,&width,&height);
+    if(restoreIsland&&IsWindow(g_hwnd)){ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);g_layoutDirty=true;}
+    if(captured) PersonalRunOcr(g_hwnd,std::move(pixels),width,height);
+    else PersonalShowToolStatus(PersonalLabel(L"OCR capture failed",L"Не удалось захватить экран"),
+        PersonalLabel(L"Windows could not capture the virtual desktop.",L"Windows не смогла захватить виртуальный экран."));
+}
+
+void PersonalOpenScreenshotFolder() {
+    const std::wstring folder=PersonalScreenshotFolder();
+    if(folder.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    ShellExecuteW(nullptr,L"open",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+}
+
 void PersonalColorPickerFinish(HWND owner, ScreenCaptureOverlayState* state) {
     if (!state || state->width <= 0 || state->height <= 0) return;
     const int x = std::max(0, std::min(state->cursor.x, state->width - 1));
@@ -24621,6 +24741,8 @@ void PersonalScreenOverlayRestoreIsland(ScreenCaptureOverlayState* state) {
         g_layoutDirty = true;
     }
 }
+
+bool PersonalStartScreenOverlay(HWND owner, bool colorMode, bool ocrMode);
 
 LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* state = reinterpret_cast<ScreenCaptureOverlayState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -24714,12 +24836,15 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 SetTextColor(dc,RGB(255,255,255));
                 DrawTextW(dc,colorText,-1,&textRect,DT_LEFT|DT_TOP|DT_NOPREFIX);
             } else if (!state->selecting) {
-                RECT label{18,18,520,54};
+                RECT label{18,18,620,54};
                 SetBkMode(dc,TRANSPARENT);
                 SetTextColor(dc,RGB(255,255,255));
-                DrawTextW(dc,PersonalLabel(L"Drag to select · Enter to save · Esc to cancel",
-                                           L"Выделите область · Enter — сохранить · Esc — отмена"),
-                          -1,&label,DT_LEFT|DT_TOP|DT_NOPREFIX);
+                const wchar_t* instruction = state->ocrMode
+                    ? PersonalLabel(L"Select text area · Enter to recognize · Esc to cancel",
+                                    L"Выделите текст · Enter — распознать · Esc — отмена")
+                    : PersonalLabel(L"Drag to select · Enter to save · Esc to cancel",
+                                    L"Выделите область · Enter — сохранить · Esc — отмена");
+                DrawTextW(dc,instruction,-1,&label,DT_LEFT|DT_TOP|DT_NOPREFIX);
             }
             EndPaint(hwnd, &paint);
             return 0;
@@ -24756,6 +24881,24 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 DestroyWindow(hwnd);
                 return 0;
             }
+            if (state->ocrMode) {
+                ReleaseCapture();
+                RECT selection{
+                    std::min(state->start.x,state->cursor.x),
+                    std::min(state->start.y,state->cursor.y),
+                    std::max(state->start.x,state->cursor.x),
+                    std::max(state->start.y,state->cursor.y)};
+                std::vector<BYTE> crop;
+                int cropWidth=0,cropHeight=0;
+                if(selection.right-selection.left>=4&&selection.bottom-selection.top>=4&&
+                   PersonalCropPixels(state->pixels,state->width,state->height,selection,&crop,&cropWidth,&cropHeight)) {
+                    PersonalRunOcr(g_hwnd,std::move(crop),cropWidth,cropHeight);
+                } else {
+                    MessageBeep(MB_ICONWARNING);
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
             if (state->selecting) {
                 state->selection = RECT{
                     std::min(state->start.x,state->cursor.x),
@@ -24784,7 +24927,12 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             if (wp == VK_RETURN && !state->colorMode) {
                 if (state->selection.right-state->selection.left >= 4 &&
                     state->selection.bottom-state->selection.top >= 4) {
-                    if (!PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection)) {
+                    if (state->ocrMode) {
+                        std::vector<BYTE> crop;
+                        int cropWidth=0,cropHeight=0;
+                        if(PersonalCropPixels(state->pixels,state->width,state->height,state->selection,&crop,&cropWidth,&cropHeight))
+                            PersonalRunOcr(g_hwnd,std::move(crop),cropWidth,cropHeight);
+                    } else if (!PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection)) {
                         PersonalShowToolStatus(PersonalLabel(L"Screenshot failed",L"Не удалось сохранить скриншот"),
                                                PersonalLabel(L"Could not write the PNG file.",L"Не удалось записать PNG-файл."));
                     }
@@ -24812,7 +24960,7 @@ LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 
-bool PersonalStartScreenOverlay(HWND owner, bool colorMode) {
+bool PersonalStartScreenOverlay(HWND owner, bool colorMode, bool ocrMode) {
     if (g_screenCaptureOverlay) return false;
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -24824,6 +24972,7 @@ bool PersonalStartScreenOverlay(HWND owner, bool colorMode) {
 
     auto state = std::make_unique<ScreenCaptureOverlayState>();
     state->colorMode = colorMode;
+    state->ocrMode = ocrMode;
     state->screenLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
     state->screenTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
     RECT virtualRect{state->screenLeft,state->screenTop,
@@ -24874,7 +25023,7 @@ bool PersonalStartScreenOverlay(HWND owner, bool colorMode) {
 }
 
 void PersonalStartRegionScreenshot(HWND owner) {
-    if (!PersonalStartScreenOverlay(owner,false)) {
+    if (!PersonalStartScreenOverlay(owner,false,false)) {
         MessageBeep(MB_ICONWARNING);
         PersonalShowToolStatus(PersonalLabel(L"Capture unavailable",L"Захват недоступен"),
                                PersonalLabel(L"Could not open the selection overlay.",L"Не удалось открыть окно выделения."));
@@ -24882,7 +25031,7 @@ void PersonalStartRegionScreenshot(HWND owner) {
 }
 
 void PersonalStartColorPicker(HWND owner) {
-    if (!PersonalStartScreenOverlay(owner,true)) {
+    if (!PersonalStartScreenOverlay(owner,true,false)) {
         MessageBeep(MB_ICONWARNING);
         PersonalShowToolStatus(PersonalLabel(L"Color Picker unavailable",L"Пипетка недоступна"),
                                PersonalLabel(L"Could not open the color picker.",L"Не удалось открыть пипетку."));
@@ -26385,9 +26534,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 return 0;
                             }
                         }
-                        if(page==14 && cp.y>=31 && cp.y<=119) {
+                        if(page==14 && cp.y>=31 && cp.y<=166) {
                             const float tileW=(right-left-8)*0.5f;
-                            const int row=cp.y>=78?1:0;
+                            const int row=ClampInt(static_cast<int>((cp.y-31)/47.0f),0,2);
                             const int col=cp.x>=left+tileW+8?1:0;
                             if(row==0 && col==0) {
                                 PersonalStartRegionScreenshot(hwnd);
@@ -26406,6 +26555,19 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 PersonalStartColorPicker(hwnd);
                             } else if(row==1 && col==1) {
                                 PersonalCleanClipboardText(hwnd);
+                            } else if(row==2 && col==0) {
+                                HMENU menu=CreatePopupMenu();
+                                if(menu) {
+                                    AppendMenuW(menu,MF_STRING,1,PersonalLabel(L"Select an area",L"Выделить область"));
+                                    AppendMenuW(menu,MF_STRING,2,PersonalLabel(L"Recognize all monitors",L"Распознать все мониторы"));
+                                    POINT pt{}; GetCursorPos(&pt);
+                                    const UINT choice=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+                                    DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
+                                    if(choice==1) PersonalStartOcr(hwnd,false);
+                                    else if(choice==2) PersonalStartOcr(hwnd,true);
+                                }
+                            } else if(row==2 && col==1) {
+                                PersonalOpenScreenshotFolder();
                             }
                             return 0;
                         }
