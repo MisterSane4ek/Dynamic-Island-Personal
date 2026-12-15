@@ -2,7 +2,19 @@
 
 An unofficial personal edition of [Dynamic Island for Windows](https://github.com/devcode90/Dynamic-Island-for-Windows) by Himanshu and upstream contributors. Native Direct2D desktop overlay for Windhawk.
 
-**Development preview — 2.1.0 Beta 6.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+**Development preview — 2.1.0 Beta 6 plus next-generation branch work.** The following images illustrate the upstream design, not verified screenshots of this build. Windows compilation and runtime testing are pending.
+
+## Next-generation branch additions
+
+The `feature/next-gen-personal-2026` branch adds:
+
+- **App Shelf:** persistent local pins for files, applications, shortcuts and folders; add through the Windows Shell picker or drop real files from Explorer while the App Shelf page is selected. Launch, remove, reorder and page through up to 12 items. This is separate from the temporary File Tray.
+- **Cursor Follow:** optional spring-based horizontal tracking while the cursor is in the top interaction band of the selected monitor. It is limited to the Top Center position, DPI-aware, clamped to the monitor work area and disabled by default.
+- **Screen Toolkit (initial set):** region and full-monitor/all-monitor PNG screenshots, automatic clipboard copy, local Windows OCR, a screen Color Picker with HEX/RGB/HSL output, Clean Text, and an action to open the screenshot folder. QR decoding and screen recording are not yet implemented.
+- **File drop zones (initial set):** real Explorer files can be dropped into File Tray, App Shelf, Windows file clipboard (CF_HDROP), or a local ZIP archive. ZIP uses the standard store method (no compression), runs in the background, and never modifies or deletes originals.
+- **Quick Lookup / Launcher:** arithmetic expressions and common length, mass, temperature, volume and speed conversions are evaluated locally. A fixed safe command catalogue opens the Screen Toolkit, App Shelf and Windows Settings pages; application launch searches PATH and the Start Menu. Arbitrary query text is never sent to cmd.exe or PowerShell. File search is not implemented yet.
+
+The existing VPN implementation has not been modified.
 
 ## Beta 6 controls
 

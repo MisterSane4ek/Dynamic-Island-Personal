@@ -6,7 +6,7 @@
 // @author          Himanshu
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
-// @compilerOptions -lole32 -loleaut32 -lshcore -ld2d1 -ldwrite -ldwmapi -lgdi32 -luser32 -lshell32 -lruntimeobject -lwindowscodecs -lsetupapi -lwinhttp -lpdh -lwinmm -liphlpapi -lcrypt32
+// @compilerOptions -lole32 -loleaut32 -lshcore -ld2d1 -ldwrite -ldwmapi -lgdi32 -luser32 -lshell32 -lruntimeobject -lwindowscodecs -lsetupapi -lwinhttp -lpdh -lwinmm -liphlpapi -lcrypt32 -lmsimg32
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -170,6 +170,9 @@ We love community contributions! To ensure high-quality updates, please follow t
   - BorderMergedMode: false
     $name: Border-Merged Mode
     $description: Attach the island flush to the top edge of the monitor without a floating gap.
+  - CursorFollow: false
+    $name: Cursor Follow
+    $description: Smoothly follow the cursor horizontally while it is in the upper 160 px of the active monitor. The island springs back to its normal anchor when the pointer leaves the top interaction band. Applies only to Top Center and is independent of Follow Mouse monitor selection.
   - ShapeStyle: default
     $name: Island Shape Style
     $description: Change the overall shape of the island (Pill, Windows 11, or macOS Notch).
@@ -528,7 +531,7 @@ We love community contributions! To ensure high-quality updates, please follow t
       - sunday: Sunday
   - QuickLookup: false
     $name: Quick Lookup (hotkey)
-    $description: "Press the Quick Lookup hotkey (Shortcuts tab) to open a search box on the island. Type a word or short phrase and press Enter, or pick your clipboard text or a recent lookup. Nothing is sent anywhere until you submit a search; searches go to en.wiktionary.org and en.wikipedia.org (and api.dictionaryapi.dev as a backup dictionary). Recent lookups are kept in memory only and cleared when the mod restarts."
+    $description: "Press the Quick Lookup hotkey (Shortcuts tab) to open the island launcher. It supports Start Menu application launching, a fixed safe command catalogue, dictionary lookups, Wikipedia summaries, local arithmetic and local unit conversions. Arithmetic and unit conversions are calculated on-device without a network request. Arbitrary command text is never passed to cmd.exe or PowerShell. Clipboard text is read only when you open the panel; recent searches stay in memory only."
   - FileTrayModule: false
     $name: File Tray (drag & drop shelf)
     $description: Adds a File Tray card to the scroll loop. Drag files onto the island to park them there, then click to open one, or use the right-click menu to clear the shelf. Files are only referenced, never copied or moved.
@@ -655,6 +658,9 @@ We love community contributions! To ensure high-quality updates, please follow t
     $name: Quick launch 2 (executable path)
   - App3: "explorer.exe"
     $name: Quick launch 3 (executable path)
+  - AppShelfItems: ""
+    $name: App Shelf data (internal)
+    $description: Internal persistent list of locally pinned files, folders and shortcuts. Managed by the App Shelf page.
   $name: Personal 2.0
 */
 // ==/WindhawkModSettings==
@@ -685,6 +691,7 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wincodec.h>
+#include <wingdi.h>
 #include <shcore.h>
 #include <windowsx.h>
 #include <audioclient.h>
@@ -705,12 +712,16 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cwctype>
+#include <locale>
+#include <iomanip>
 #include <cstdint>
 #include <cwchar>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -725,6 +736,13 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
+#if __has_include(<winrt/Windows.Graphics.Imaging.h>) && __has_include(<winrt/Windows.Media.Ocr.h>)
+#define DYNAMIC_ISLAND_HAS_LOCAL_OCR 1
+#include <winrt/Windows.Graphics.Imaging.h>
+#include <winrt/Windows.Media.Ocr.h>
+#else
+#define DYNAMIC_ISLAND_HAS_LOCAL_OCR 0
+#endif
 #if __has_include(<winrt/Windows.UI.Notifications.Management.h>) && \
     __has_include(<winrt/Windows.UI.Notifications.h>)
 #define DYNAMIC_ISLAND_HAS_USER_NOTIFICATION_LISTENER 1
@@ -1272,6 +1290,7 @@ struct Settings {
     bool personalBrowser = true;
     int personalDiskWarning = 90;
     std::array<std::wstring,3> personalApps;
+    std::vector<std::wstring> appShelfItems;
 
     Position position = Position::TopCenter;
     int targetMonitor = 0;
@@ -1356,6 +1375,7 @@ struct Settings {
     int autoHideIdleSeconds = 0;
     bool autoHideFullscreen = true;
     bool borderMergedMode = false;
+    bool cursorFollow = false;
     bool unhideOnHover = true;
     bool alwaysOnTop = true;
     bool expandOnHover = true;
@@ -1905,6 +1925,7 @@ template<class F> bool StartBackground(F&& fn) {
 std::atomic<int> g_personalSection{3};
 std::atomic<bool> g_windowsDarkMode{false};
 std::atomic<int> g_personalClockPage{3}, g_personalSystemPage{2}, g_personalMediaPage{12}, g_personalToolsPage{8};
+std::atomic<int> g_appShelfPage{0};
 std::atomic<bool> g_personalMediaContext{false};
 std::atomic<bool> g_personalCityClock{false};
 std::atomic<unsigned long long> g_personalWeatherRevision{0};
@@ -1960,7 +1981,10 @@ std::atomic<int> g_hoveredFileTrayAction = -1;  // -2 = bin, -3 = paste, -4 = pr
 std::atomic<int> g_fileTrayScroll{0};           // index of the first visible row (newest-first order)
 std::atomic<bool> g_fileTrayPagerOn{true};      // Modules.FileTrayNavigation: pager shown
 std::atomic<bool> g_fileTrayWheelOn{false};     // Modules.FileTrayNavigation: wheel scroll + scrollbar
-std::atomic<bool> g_trayDragOver{false};      // a file drag from outside is hovering the island
+std::atomic<bool> g_trayDragOver{false};      // a virtual-file/text drag from outside is hovering the island
+std::atomic<bool> g_appShelfDragOver{false};   // legacy App Shelf drag state
+std::atomic<bool> g_universalDropOver{false};  // real files are hovering the four-zone drop surface
+std::atomic<int> g_universalDropZone{-1};      // 0 File Tray, 1 App Shelf, 2 Clipboard, 3 ZIP
 std::atomic<bool> g_trayInternalDrag{false};  // a drag that started from the tray itself is running
 std::atomic<int> g_tabEdgeBump{0};            // +1 / -1: wheel or swipe pushed past the last / first tab
 std::atomic<double> g_tabLastPaintAt{0.0};    // last time the tab view painted a moving frame
@@ -2187,12 +2211,14 @@ int PersonalGroup(int page) {
         case 5: case 12: return 12;
         case 11: return 11;
         case 13: return 13;
+        case 14: return 14;
+        case 15: return 15;
         case 4: case 8: return 8;
         default: return 3;
     }
 }
 struct PersonalTabList {
-    std::array<int,7> values{};
+    std::array<int,9> values{};
     size_t count=0;
     void push_back(int v) { if(count<values.size()) values[count++]=v; }
     size_t size() const { return count; }
@@ -2211,6 +2237,8 @@ PersonalTabList PersonalActiveTabs(const Settings& settings, bool mediaContext) 
     }
     tabs.push_back(11);
     tabs.push_back(settings.fileTrayModule && g_personalToolsPage.load()==4?4:8);
+    tabs.push_back(14);  // Screen Toolkit
+    tabs.push_back(15);  // Persistent App Shelf
     return tabs;
 }
 PersonalTabList PersonalActiveTabs(const Settings& settings) {
@@ -3264,6 +3292,17 @@ void LoadSettings() {
     next.personalBrowser = Wh_GetIntSetting(L"Personal.BrowserPassThrough") != 0;
     next.personalDiskWarning = ClampInt(Wh_GetIntSetting(L"Personal.DiskWarning"), 0, 100);
     for (int i=0;i<3;++i) next.personalApps[i] = GetStringSettingCopy((L"Personal.App" + std::to_wstring(i+1)).c_str());
+    {
+        const std::wstring encoded = GetStringSettingCopy(L"Personal.AppShelfItems");
+        size_t begin = 0;
+        while (begin < encoded.size() && next.appShelfItems.size() < 12) {
+            const size_t end = encoded.find(L'\n', begin);
+            std::wstring item = encoded.substr(begin, end == std::wstring::npos ? std::wstring::npos : end - begin);
+            if (!item.empty() && item.find(L'\r') == std::wstring::npos) next.appShelfItems.push_back(std::move(item));
+            if (end == std::wstring::npos) break;
+            begin = end + 1;
+        }
+    }
 
     const std::wstring position = GetStringSettingCopy(L"Appearance.Position");
     if (EqualsNoCase(position, L"top-left")) {
@@ -3843,6 +3882,7 @@ void LoadSettings() {
     }
 
     next.borderMergedMode = Wh_GetIntSetting(L"Appearance.BorderMergedMode") != 0;
+    next.cursorFollow = Wh_GetIntSetting(L"Appearance.CursorFollow") != 0;
     next.autoHideFullscreen = Wh_GetIntSetting(L"Behavior.AutoHideFullscreen") != 0;
     next.autoHideFullscreen = Wh_GetIntValue(L"PersonalFullscreenOverride",next.autoHideFullscreen?1:0)!=0;
     next.hardwareMonitorModule = Wh_GetIntSetting(L"Modules.HardwareMonitorModule") != 0;
@@ -4567,6 +4607,8 @@ static std::atomic<int> g_dragX{0}, g_dragY{0};
 static bool g_islandDragging = false;
 static POINT g_dragStart = {};
 static int g_dragBaseX = 0, g_dragBaseY = 0;
+// Render-thread-owned displacement; not persisted because it is a transient interaction.
+static float g_cursorFollowOffset = 0.0f;
 static void SavePersonalPosition() {
     Wh_SetIntValue(L"PersonalDragX", g_dragX);
     Wh_SetIntValue(L"PersonalDragY", g_dragY);
@@ -4639,6 +4681,12 @@ StageLayout ComputeStageLayout(const Settings& settings, float pillW, float pill
     if (g_dragX || g_dragY || g_islandDragging) {
         s.origin.x += g_dragX;
         s.origin.y += g_dragY;
+        ClampPersonalOrigin(s.origin, work, s.pillLeft, s.pillTop, pillW, pillH);
+    }
+    // Cursor Follow is separate from the active-monitor "Follow Mouse" setting.
+    // Keep the entire pill inside the selected monitor's work area.
+    if (settings.cursorFollow && settings.position == Position::TopCenter && !g_islandDragging) {
+        s.origin.x += static_cast<int>(std::lround(g_cursorFollowOffset));
         ClampPersonalOrigin(s.origin, work, s.pillLeft, s.pillTop, pillW, pillH);
     }
     return s;
@@ -7976,7 +8024,7 @@ std::wstring NormalizePart(const std::wstring& in) {
     out.reserve(in.size());
     bool pendingSpace = false;
     for (wchar_t ch : in) {
-        if (iswspace(ch) || ch == L'|') {
+        if (std::iswspace(ch) || ch == L'|') {
             pendingSpace = !out.empty();
             continue;
         }
@@ -10296,6 +10344,247 @@ std::wstring LookupTypedQuery(const LookupUiState& ui) {
     return ui.text.substr(a, b - a + 1);
 }
 
+
+std::wstring LocalTrim(const std::wstring& value) {
+    const size_t first=value.find_first_not_of(L" \t\r\n");
+    if(first==std::wstring::npos) return {};
+    const size_t last=value.find_last_not_of(L" \t\r\n");
+    return value.substr(first,last-first+1);
+}
+
+std::wstring LocalFormatNumber(double value) {
+    if(!std::isfinite(value)) return {};
+    std::wostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << std::setprecision(12) << std::defaultfloat << value;
+    return stream.str();
+}
+
+class LocalMathParser {
+public:
+    explicit LocalMathParser(const std::wstring& text) : text_(text) {}
+    bool Evaluate(double* result) {
+        if(!result) return false;
+        failed_=false; position_=0;
+        const double value=ParseExpression();
+        SkipSpaces();
+        if(failed_ || position_!=text_.size() || !std::isfinite(value)) return false;
+        *result=value;
+        return true;
+    }
+private:
+    const std::wstring& text_;
+    size_t position_=0;
+    bool failed_=false;
+    void SkipSpaces() {
+        while(position_<text_.size() && iswspace(text_[position_])) ++position_;
+    }
+    bool Consume(wchar_t ch) {
+        SkipSpaces();
+        if(position_<text_.size() && text_[position_]==ch) { ++position_; return true; }
+        return false;
+    }
+    double ParseExpression() {
+        double value=ParseTerm();
+        while(!failed_) {
+            if(Consume(L'+')) value+=ParseTerm();
+            else if(Consume(L'-')) value-=ParseTerm();
+            else break;
+        }
+        return value;
+    }
+    double ParseTerm() {
+        double value=ParsePower();
+        while(!failed_) {
+            if(Consume(L'*')) value*=ParsePower();
+            else if(Consume(L'/')) {
+                const double divisor=ParsePower();
+                if(std::fabs(divisor)<1e-15) { failed_=true; return 0.0; }
+                value/=divisor;
+            } else if(Consume(L'%')) {
+                const double divisor=ParsePower();
+                if(std::fabs(divisor)<1e-15) { failed_=true; return 0.0; }
+                value=std::fmod(value,divisor);
+            } else break;
+        }
+        return value;
+    }
+    double ParsePower() {
+        double value=ParseUnary();
+        if(Consume(L'^')) value=std::pow(value,ParsePower());
+        return value;
+    }
+    double ParseUnary() {
+        if(Consume(L'+')) return ParseUnary();
+        if(Consume(L'-')) return -ParseUnary();
+        return ParsePrimary();
+    }
+    double ParsePrimary() {
+        SkipSpaces();
+        if(Consume(L'(')) {
+            const double value=ParseExpression();
+            if(!Consume(L')')) failed_=true;
+            return value;
+        }
+        if(position_>=text_.size()) { failed_=true; return 0.0; }
+        if(std::iswalpha(text_[position_])) {
+            std::wstring name;
+            while(position_<text_.size() && (std::iswalpha(text_[position_]) || text_[position_]==L'_'))
+                name.push_back(static_cast<wchar_t>(std::towlower(text_[position_++])));
+            if(name==L"pi") return 3.14159265358979323846;
+            if(name==L"e") return 2.71828182845904523536;
+            if(!Consume(L'(')) { failed_=true; return 0.0; }
+            const double argument=ParseExpression();
+            if(!Consume(L')')) { failed_=true; return 0.0; }
+            if(name==L"sqrt") {
+                if(argument<0.0) failed_=true;
+                return failed_?0.0:std::sqrt(argument);
+            }
+            if(name==L"abs") return std::fabs(argument);
+            if(name==L"sin") return std::sin(argument);
+            if(name==L"cos") return std::cos(argument);
+            if(name==L"tan") return std::tan(argument);
+            if(name==L"log") {
+                if(argument<=0.0) failed_=true;
+                return failed_?0.0:std::log10(argument);
+            }
+            if(name==L"ln") {
+                if(argument<=0.0) failed_=true;
+                return failed_?0.0:std::log(argument);
+            }
+            if(name==L"floor") return std::floor(argument);
+            if(name==L"ceil") return std::ceil(argument);
+            if(name==L"round") return std::round(argument);
+            failed_=true;
+            return 0.0;
+        }
+        const wchar_t* begin=text_.c_str()+position_;
+        wchar_t* end=nullptr;
+        const double value=std::wcstod(begin,&end);
+        if(end==begin) { failed_=true; return 0.0; }
+        position_=static_cast<size_t>(end-text_.c_str());
+        return value;
+    }
+};
+
+enum class LocalUnitCategory { Length, Mass, Temperature, Volume, Speed };
+struct LocalUnitDefinition {
+    LocalUnitCategory category;
+    double scale;
+    double offset;
+    const wchar_t* label;
+};
+
+std::wstring LocalNormalizeUnit(std::wstring value) {
+    value=ToLowerCopy(LocalTrim(value));
+    std::replace(value.begin(),value.end(),L'ё',L'е');
+    value.erase(std::remove_if(value.begin(),value.end(),[](wchar_t ch) {
+        return std::iswspace(ch) || ch==L'.' || ch==L',';
+    }),value.end());
+    if(value==L"км"||value==L"километр"||value==L"километра"||value==L"километров"||value==L"km"||value==L"kilometer"||value==L"kilometers") return L"km";
+    if(value==L"м"||value==L"метр"||value==L"метра"||value==L"метров"||value==L"m"||value==L"meter"||value==L"meters") return L"m";
+    if(value==L"см"||value==L"сантиметр"||value==L"сантиметра"||value==L"сантиметров"||value==L"cm"||value==L"centimeter"||value==L"centimeters") return L"cm";
+    if(value==L"мм"||value==L"миллиметр"||value==L"миллиметра"||value==L"миллиметров"||value==L"mm"||value==L"millimeter"||value==L"millimeters") return L"mm";
+    if(value==L"миля"||value==L"мили"||value==L"миль"||value==L"милях"||value==L"mile"||value==L"miles"||value==L"mi"||value==L"милю") return L"mi";
+    if(value==L"фут"||value==L"фута"||value==L"футов"||value==L"foot"||value==L"feet"||value==L"ft") return L"ft";
+    if(value==L"дюйм"||value==L"дюйма"||value==L"дюймов"||value==L"inch"||value==L"inches"||value==L"in") return L"in";
+    if(value==L"ярд"||value==L"ярда"||value==L"ярдов"||value==L"yard"||value==L"yards"||value==L"yd") return L"yd";
+    if(value==L"кг"||value==L"килограмм"||value==L"килограмма"||value==L"килограммов"||value==L"kg"||value==L"kilogram"||value==L"kilograms") return L"kg";
+    if(value==L"г"||value==L"грамм"||value==L"грамма"||value==L"граммов"||value==L"g"||value==L"gram"||value==L"grams") return L"g";
+    if(value==L"мг"||value==L"миллиграмм"||value==L"миллиграмма"||value==L"миллиграммов"||value==L"mg") return L"mg";
+    if(value==L"фунт"||value==L"фунта"||value==L"фунтов"||value==L"lb"||value==L"lbs"||value==L"pound"||value==L"pounds") return L"lb";
+    if(value==L"унция"||value==L"унции"||value==L"унций"||value==L"oz"||value==L"ounce"||value==L"ounces") return L"oz";
+    if(value==L"градус"||value==L"градуса"||value==L"градусов"||value==L"цельсия"||value==L"цельсий"||value==L"celsius"||value==L"°c"||value==L"c"||value==L"degrees") return L"c";
+    if(value==L"фаренгейт"||value==L"фаренгейта"||value==L"фаренгейтов"||value==L"фаренгейтах"||value==L"fahrenheit"||value==L"°f"||value==L"f") return L"f";
+    if(value==L"кельвин"||value==L"кельвина"||value==L"кельвинов"||value==L"kelvin"||value==L"k") return L"k";
+    if(value==L"л"||value==L"литр"||value==L"литра"||value==L"литров"||value==L"l"||value==L"liter"||value==L"liters") return L"l";
+    if(value==L"мл"||value==L"миллилитр"||value==L"миллилитра"||value==L"миллилитров"||value==L"ml"||value==L"milliliter"||value==L"milliliters") return L"ml";
+    if(value==L"галлон"||value==L"галлона"||value==L"галлонов"||value==L"gallon"||value==L"gallons"||value==L"gal") return L"gal";
+    if(value==L"км/ч"||value==L"кмч"||value==L"km/h"||value==L"kph") return L"kmh";
+    if(value==L"миль/ч"||value==L"мильч"||value==L"mph") return L"mph";
+    if(value==L"м/с"||value==L"мс"||value==L"m/s"||value==L"mps") return L"ms";
+    return {};
+}
+
+bool LocalGetUnitDefinition(const std::wstring& raw, LocalUnitDefinition* out) {
+    if(!out) return false;
+    const std::wstring unit=LocalNormalizeUnit(raw);
+    if(unit==L"km") *out={LocalUnitCategory::Length,1000.0,0.0,L"km"};
+    else if(unit==L"m") *out={LocalUnitCategory::Length,1.0,0.0,L"m"};
+    else if(unit==L"cm") *out={LocalUnitCategory::Length,0.01,0.0,L"cm"};
+    else if(unit==L"mm") *out={LocalUnitCategory::Length,0.001,0.0,L"mm"};
+    else if(unit==L"mi") *out={LocalUnitCategory::Length,1609.344,0.0,L"mi"};
+    else if(unit==L"ft") *out={LocalUnitCategory::Length,0.3048,0.0,L"ft"};
+    else if(unit==L"in") *out={LocalUnitCategory::Length,0.0254,0.0,L"in"};
+    else if(unit==L"yd") *out={LocalUnitCategory::Length,0.9144,0.0,L"yd"};
+    else if(unit==L"kg") *out={LocalUnitCategory::Mass,1.0,0.0,L"kg"};
+    else if(unit==L"g") *out={LocalUnitCategory::Mass,0.001,0.0,L"g"};
+    else if(unit==L"mg") *out={LocalUnitCategory::Mass,0.000001,0.0,L"mg"};
+    else if(unit==L"lb") *out={LocalUnitCategory::Mass,0.45359237,0.0,L"lb"};
+    else if(unit==L"oz") *out={LocalUnitCategory::Mass,0.028349523125,0.0,L"oz"};
+    else if(unit==L"c") *out={LocalUnitCategory::Temperature,1.0,273.15,L"°C"};
+    else if(unit==L"f") *out={LocalUnitCategory::Temperature,5.0/9.0,459.67,L"°F"};
+    else if(unit==L"k") *out={LocalUnitCategory::Temperature,1.0,0.0,L"K"};
+    else if(unit==L"l") *out={LocalUnitCategory::Volume,1.0,0.0,L"L"};
+    else if(unit==L"ml") *out={LocalUnitCategory::Volume,0.001,0.0,L"mL"};
+    else if(unit==L"gal") *out={LocalUnitCategory::Volume,3.785411784,0.0,L"gal"};
+    else if(unit==L"kmh") *out={LocalUnitCategory::Speed,1.0/3.6,0.0,L"km/h"};
+    else if(unit==L"mph") *out={LocalUnitCategory::Speed,0.44704,0.0,L"mph"};
+    else if(unit==L"ms") *out={LocalUnitCategory::Speed,1.0,0.0,L"m/s"};
+    else return false;
+    return true;
+}
+
+bool LocalTryUnitConversion(const std::wstring& query, std::wstring* valueText, std::wstring* detailText) {
+    if(!valueText||!detailText) return false;
+    std::wstring normalized=query;
+    for(size_t i=1;i+1<normalized.size();++i)
+        if(normalized[i]==L',' && std::iswdigit(normalized[i-1]) && std::iswdigit(normalized[i+1])) normalized[i]=L'.';
+    const wchar_t* begin=normalized.c_str();
+    wchar_t* numberEnd=nullptr;
+    const double value=std::wcstod(begin,&numberEnd);
+    if(numberEnd==begin || !std::isfinite(value)) return false;
+    std::wstring remainder=CollapseWhitespace(LocalTrim(numberEnd));
+    size_t split=remainder.find(L" в ");
+    size_t delimiterLength=3;
+    if(split==std::wstring::npos) { split=remainder.find(L" to "); delimiterLength=4; }
+    if(split==std::wstring::npos) return false;
+    const std::wstring fromText=LocalTrim(remainder.substr(0,split));
+    const std::wstring toText=LocalTrim(remainder.substr(split+delimiterLength));
+    LocalUnitDefinition from{},to{};
+    if(!LocalGetUnitDefinition(fromText,&from)||!LocalGetUnitDefinition(toText,&to)||
+       from.category!=to.category) return false;
+    const double base=(value+from.offset)*from.scale;
+    const double converted=base/to.scale-to.offset;
+    if(!std::isfinite(converted)) return false;
+    *valueText=LocalFormatNumber(converted)+L" "+to.label;
+    *detailText=LocalFormatNumber(value)+L" "+from.label+L"  →  "+*valueText;
+    return true;
+}
+
+bool LocalTryEvaluateQuery(const std::wstring& query, std::wstring* valueText, std::wstring* detailText) {
+    if(!valueText||!detailText) return false;
+    if(LocalTryUnitConversion(query,valueText,detailText)) return true;
+    std::wstring expression=LocalTrim(query);
+    for(size_t i=1;i+1<expression.size();++i)
+        if(expression[i]==L',' && std::iswdigit(expression[i-1]) && std::iswdigit(expression[i+1])) expression[i]=L'.';
+    if(expression.empty() || expression.size()>96) return false;
+    // Do not interpret ordinary words as commands: only numeric expressions and
+    // the small, explicit math-function grammar are accepted.
+    bool hasDigit=false,hasOperator=false;
+    for(wchar_t ch:expression) {
+        if(std::iswdigit(ch)) hasDigit=true;
+        if(ch==L'+'||ch==L'-'||ch==L'*'||ch==L'/'||ch==L'%'||ch==L'^'||ch==L'('||ch==L')') hasOperator=true;
+    }
+    if(!hasDigit || !hasOperator) return false;
+    LocalMathParser parser(expression);
+    double result=0.0;
+    if(!parser.Evaluate(&result)) return false;
+    *valueText=LocalFormatNumber(result);
+    *detailText=PersonalLabel(L"Calculator · local",L"Калькулятор · локально");
+    return !valueText->empty();
+}
+
 std::vector<LookupRow> BuildLookupRows(const std::vector<LookupRecent>& recents,
                                        const LookupUiState& ui) {
     std::vector<LookupRow> rows;
@@ -10317,6 +10606,11 @@ std::vector<LookupRow> BuildLookupRows(const std::vector<LookupRecent>& recents,
         return rows;
     }
 
+    std::wstring localValue, localDetail;
+    if(LocalTryEvaluateQuery(typed,&localValue,&localDetail)) {
+        rows.push_back({LookupRowKind::Typed,typed,localValue,localDetail});
+        return rows;
+    }
     rows.push_back({LookupRowKind::Typed, typed, typed, std::wstring()});
     const std::wstring needle = ToLowerCopy(typed);
     for (const LookupRecent& r : recents) {
@@ -10435,7 +10729,7 @@ std::wstring CollapseWhitespace(const std::wstring& in, size_t maxChars = std::w
     std::wstring out;
     bool pendingSpace = false;
     for (wchar_t ch : in) {
-        if (iswspace(ch) || ch == 0x00A0 || ch == L'\0') {
+        if (std::iswspace(ch) || ch == 0x00A0 || ch == L'\0') {
             pendingSpace = !out.empty();
             continue;
         }
@@ -11175,6 +11469,177 @@ void CloseLookupPanel(HWND hwnd) {
 }
 
 // Runs a lookup and shows the outcome in the panel.
+
+// ── Safe local command catalogue and Start Menu application launch ────────────
+void PersonalShowToolStatus(const std::wstring& title, const std::wstring& body);
+void PersonalStartRegionScreenshot(HWND owner);
+void PersonalStartColorPicker(HWND owner);
+void PersonalStartOcr(HWND owner, bool wholeScreen);
+void PersonalCleanClipboardText(HWND owner);
+void PersonalCaptureScreen(HWND owner, bool allMonitors);
+void PersonalOpenScreenshotFolder();
+
+bool PersonalLaunchPath(const std::wstring& path) {
+    if(path.empty() || GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES) return false;
+    EndLookupSession(g_hwnd);
+    SHELLEXECUTEINFOW info{};
+    info.cbSize=sizeof(info);
+    info.fMask=SEE_MASK_FLAG_NO_UI|SEE_MASK_NOCLOSEPROCESS;
+    info.lpFile=path.c_str();
+    info.nShow=SW_SHOWNORMAL;
+    const bool launched=ShellExecuteExW(&info)!=FALSE;
+    if(info.hProcess) CloseHandle(info.hProcess);
+    return launched;
+}
+
+struct PersonalStartMenuMatch {
+    std::wstring label;
+    std::wstring path;
+};
+
+void PersonalSearchStartMenuDirectory(const std::wstring& directory,const std::wstring& query,
+                                      int depth,size_t* visited,
+                                      std::vector<PersonalStartMenuMatch>* exact,
+                                      std::vector<PersonalStartMenuMatch>* partial) {
+    if(!visited||!exact||!partial||depth>5||*visited>=2500||exact->size()>1||partial->size()>1) return;
+    WIN32_FIND_DATAW data{};
+    const std::wstring pattern=directory+L"\\*";
+    HANDLE find=FindFirstFileW(pattern.c_str(),&data);
+    if(find==INVALID_HANDLE_VALUE) return;
+    do {
+        if(wcscmp(data.cFileName,L".")==0||wcscmp(data.cFileName,L"..")==0) continue;
+        if(++(*visited)>2500) break;
+        const std::wstring path=directory+L"\\"+data.cFileName;
+        if(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
+            if(depth<5 && !(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+                PersonalSearchStartMenuDirectory(path,query,depth+1,visited,exact,partial);
+            continue;
+        }
+        const std::wstring lowerName=ToLowerCopy(data.cFileName);
+        const size_t dot=lowerName.find_last_of(L'.');
+        if(dot==std::wstring::npos) continue;
+        const std::wstring extension=lowerName.substr(dot);
+        if(extension!=L".lnk"&&extension!=L".url"&&extension!=L".exe") continue;
+        const std::wstring label=data.cFileName;
+        const std::wstring stem=lowerName.substr(0,dot);
+        PersonalStartMenuMatch match{label,path};
+        if(stem==query) exact->push_back(std::move(match));
+        else if(stem.find(query)!=std::wstring::npos && partial->size()<3) partial->push_back(std::move(match));
+        if(exact->size()>1) break;
+    } while(FindNextFileW(find,&data));
+    FindClose(find);
+}
+
+bool PersonalLaunchApplication(const std::wstring& rawQuery) {
+    const std::wstring query=LocalTrim(rawQuery);
+    if(query.empty()||query.size()>80) return false;
+    if(GetFileAttributesW(query.c_str())!=INVALID_FILE_ATTRIBUTES) {
+        const bool launched=PersonalLaunchPath(query);
+        PersonalShowToolStatus(launched?PersonalLabel(L"Opened",L"Открыто")
+                                       :PersonalLabel(L"Could not open item",L"Не удалось открыть элемент"),query);
+        return true;
+    }
+
+    // Search PATH for an explicit executable name; no command interpreter is used.
+    if(query.find_first_of(L"\\/:*?\"<>|")==std::wstring::npos) {
+        std::wstring executable=query;
+        const std::wstring lowerExecutable=ToLowerCopy(executable);
+        if(lowerExecutable.size()<4 || lowerExecutable.substr(lowerExecutable.size()-4)!=L".exe")
+            executable+=L".exe";
+        std::vector<wchar_t> buffer(32768);
+        const DWORD length=SearchPathW(nullptr,executable.c_str(),nullptr,
+                                       static_cast<DWORD>(buffer.size()),buffer.data(),nullptr);
+        if(length>0&&length<buffer.size()) {
+            const std::wstring path(buffer.data(),length);
+            const bool launched=PersonalLaunchPath(path);
+            PersonalShowToolStatus(launched?PersonalLabel(L"Application launched",L"Приложение запущено")
+                                           :PersonalLabel(L"Could not launch application",L"Не удалось запустить приложение"),
+                                   BaseNameFromPath(path));
+            return true;
+        }
+    }
+
+    const std::wstring lowerQuery=ToLowerCopy(query);
+    if(lowerQuery.find_first_of(L"\\/:*?\"<>|")==std::wstring::npos) {
+        std::vector<PersonalStartMenuMatch> exact,partial;
+        size_t visited=0;
+        for(REFKNOWNFOLDERID folderId : {FOLDERID_Programs,FOLDERID_CommonPrograms}) {
+            PWSTR known=nullptr;
+            if(SUCCEEDED(SHGetKnownFolderPath(folderId,0,nullptr,&known))&&known) {
+                PersonalSearchStartMenuDirectory(known,lowerQuery,0,&visited,&exact,&partial);
+                CoTaskMemFree(known);
+            }
+            if(exact.size()>1) break;
+        }
+        const PersonalStartMenuMatch* match=nullptr;
+        if(exact.size()==1) match=&exact.front();
+        else if(exact.empty()&&partial.size()==1) match=&partial.front();
+        if(match) {
+            if(PersonalLaunchPath(match->path)) {
+                PersonalShowToolStatus(PersonalLabel(L"Application launched",L"Приложение запущено"),
+                                       match->label);
+                return true;
+            }
+            PersonalShowToolStatus(PersonalLabel(L"Could not launch application",L"Не удалось запустить приложение"),
+                                   match->label);
+            return true;
+        }
+        if(exact.size()>1||partial.size()>1) {
+            PersonalShowToolStatus(PersonalLabel(L"More than one app matches",L"Найдено несколько приложений"),
+                                   PersonalLabel(L"Refine the application name.",L"Уточните название приложения."));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PersonalTryRunSafeCommand(const std::wstring& rawQuery) {
+    const std::wstring query=ToLowerCopy(CollapseWhitespace(LocalTrim(rawQuery)));
+    if(query==L"screenshot"||query==L"region screenshot"||query==L"скриншот"||query==L"область") {
+        EndLookupSession(g_hwnd); PersonalStartRegionScreenshot(g_hwnd); return true;
+    }
+    if(query==L"full screenshot"||query==L"полный скриншот"||query==L"весь экран") {
+        EndLookupSession(g_hwnd); PersonalCaptureScreen(g_hwnd,false); return true;
+    }
+    if(query==L"color picker"||query==L"пипетка") {
+        EndLookupSession(g_hwnd); PersonalStartColorPicker(g_hwnd); return true;
+    }
+    if(query==L"ocr"||query==L"распознать текст") {
+        EndLookupSession(g_hwnd); PersonalStartOcr(g_hwnd,false); return true;
+    }
+    if(query==L"clean text"||query==L"очистить текст") {
+        EndLookupSession(g_hwnd); PersonalCleanClipboardText(g_hwnd); return true;
+    }
+    if(query==L"open captures"||query==L"screenshot folder"||query==L"папка снимков") {
+        EndLookupSession(g_hwnd); PersonalOpenScreenshotFolder(); return true;
+    }
+    if(query==L"screen toolkit"||query==L"инструменты экрана") {
+        EndLookupSession(g_hwnd); PersonalOpenPage(14,false,GetSettingsCopy()); return true;
+    }
+    if(query==L"app shelf"||query==L"полка приложений") {
+        EndLookupSession(g_hwnd); PersonalOpenPage(15,false,GetSettingsCopy()); return true;
+    }
+    if(query==L"quick settings"||query==L"быстрые настройки") {
+        EndLookupSession(g_hwnd); PersonalOpenPage(13,false,GetSettingsCopy()); return true;
+    }
+    const wchar_t* settingsUri=nullptr;
+    if(query==L"sound settings"||query==L"звук") settingsUri=L"ms-settings:sound";
+    else if(query==L"network settings"||query==L"сеть") settingsUri=L"ms-settings:network";
+    else if(query==L"display settings"||query==L"экран") settingsUri=L"ms-settings:display";
+    else if(query==L"bluetooth settings"||query==L"bluetooth"||query==L"блютуз") settingsUri=L"ms-settings:bluetooth";
+    else if(query==L"windows settings"||query==L"настройки windows") settingsUri=L"ms-settings:";
+    if(settingsUri) {
+        EndLookupSession(g_hwnd);
+        const HINSTANCE result=ShellExecuteW(nullptr,L"open",settingsUri,nullptr,nullptr,SW_SHOWNORMAL);
+        PersonalShowToolStatus(result>reinterpret_cast<HINSTANCE>(32)
+            ?PersonalLabel(L"Windows Settings opened",L"Открыты параметры Windows")
+            :PersonalLabel(L"Could not open Settings",L"Не удалось открыть параметры"),
+            settingsUri);
+        return true;
+    }
+    return false;
+}
+
 void SubmitLookup(const std::wstring& rawText) {
     const std::wstring query = QuickLookup::NormalizeQuery(rawText);
     if (query.empty() || query.size() > QuickLookup::kMaxQueryChars) {
@@ -11192,6 +11657,25 @@ void SubmitLookup(const std::wstring& rawText) {
     LookupSnapshot snap;
     snap.active = true;
     snap.query = query;
+
+    if(PersonalTryRunSafeCommand(query)) return;
+    std::wstring localValue, localDetail;
+    if(LocalTryEvaluateQuery(query,&localValue,&localDetail)) {
+        QuickLookup::Result local;
+        local.title=localValue;
+        local.subtitle=localDetail;
+        local.body=localDetail;
+        local.source=PersonalLabel(L"Local tools",L"Локальные инструменты");
+        QuickLookup::FillSnapshot(snap,query,true,&local,now);
+        {
+            std::lock_guard lock(g_stateMutex);
+            QuickLookup::PushRecentLocked(g_state,query,local);
+        }
+        PublishNewLookup(snap,false);
+        return;
+    }
+
+    if(PersonalLaunchApplication(query)) return;
 
     const std::wstring key = ToLowerCopy(query);
     bool cachedFound = false;
@@ -13066,6 +13550,136 @@ void ShowMediaSourcePopup(HWND hwnd, POINT screenPoint) {
 }
 
 void PersonalToolsMenu(HWND hwnd, int section=0);
+
+// ── Persistent App Shelf ──────────────────────────────────────────────────────
+// App Shelf is deliberately separate from File Tray: these are persistent
+// references to local files/folders/shortcuts, never copied or moved.
+constexpr size_t kPersonalAppShelfLimit = 12;
+constexpr int kPersonalAppShelfRowsPerPage = 4;
+constexpr float kPersonalAppShelfRowTop = 76.0f;
+constexpr float kPersonalAppShelfRowHeight = 27.0f;
+
+void PersonalAppShelfSave(const std::vector<std::wstring>& items) {
+    std::wstring encoded;
+    for (const auto& item : items) {
+        if (item.empty() || item.find_first_of(L"\r\n") != std::wstring::npos) continue;
+        if (!encoded.empty()) encoded.push_back(L'\n');
+        encoded += item;
+    }
+    if (!Wh_SetStringValue(L"Personal.AppShelfItems", encoded.c_str())) {
+        Wh_Log(L"App Shelf: could not persist the pinned item list.");
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    {
+        std::lock_guard lock(g_settingsMutex);
+        g_settings.appShelfItems = items;
+    }
+    const int pageCount = std::max(1, static_cast<int>((items.size() + kPersonalAppShelfRowsPerPage - 1) / kPersonalAppShelfRowsPerPage));
+    g_appShelfPage.store(std::min(g_appShelfPage.load(), pageCount - 1));
+    g_layoutDirty = true;
+}
+
+bool PersonalAppShelfPick(HWND owner, bool folders, std::vector<std::wstring>* selected) {
+    if (!selected) return false;
+    selected->clear();
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitialize = SUCCEEDED(init);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
+
+    ComPtr<IFileOpenDialog> dialog;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_PPV_ARGS(&dialog));
+    if (SUCCEEDED(hr)) {
+        DWORD options = 0;
+        hr = dialog->GetOptions(&options);
+        if (SUCCEEDED(hr)) {
+            options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            if (folders) {
+                options |= FOS_PICKFOLDERS;
+                options &= ~FOS_ALLOWMULTISELECT;
+                dialog->SetTitle(PersonalLabel(L"Add folders to App Shelf", L"Добавить папки на полку"));
+            } else {
+                options |= FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
+                dialog->SetTitle(PersonalLabel(L"Add files or applications to App Shelf", L"Добавить файлы или приложения на полку"));
+            }
+            hr = dialog->SetOptions(options);
+        }
+        if (SUCCEEDED(hr)) hr = dialog->Show(owner);
+        if (SUCCEEDED(hr)) {
+            ComPtr<IShellItemArray> results;
+            hr = dialog->GetResults(&results);
+            if (SUCCEEDED(hr)) {
+                DWORD count = 0;
+                hr = results->GetCount(&count);
+                if (SUCCEEDED(hr)) {
+                    for (DWORD i = 0; i < count; ++i) {
+                        ComPtr<IShellItem> item;
+                        if (FAILED(results->GetItemAt(i, &item))) continue;
+                        PWSTR path = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                            selected->emplace_back(path);
+                            CoTaskMemFree(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (uninitialize) CoUninitialize();
+    return SUCCEEDED(hr) && !selected->empty();
+}
+
+void PersonalAppShelfAddPaths(const std::vector<std::wstring>& paths) {
+    auto items = GetSettingsCopy().appShelfItems;
+    for (const auto& path : paths) {
+        if (items.size() >= kPersonalAppShelfLimit) break;
+        if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        const bool duplicate = std::any_of(items.begin(), items.end(), [&](const std::wstring& existing) {
+            return CompareStringOrdinal(existing.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL;
+        });
+        if (!duplicate) items.push_back(path);
+    }
+    PersonalAppShelfSave(items);
+}
+
+void PersonalAppShelfAdd(HWND owner, bool folders) {
+    std::vector<std::wstring> selected;
+    if (PersonalAppShelfPick(owner, folders, &selected)) PersonalAppShelfAddPaths(selected);
+}
+
+void PersonalAppShelfLaunch(const std::wstring& path) {
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpFile = path.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&info)) {
+        Wh_Log(L"App Shelf: ShellExecuteExW failed for a pinned item (error %lu).", GetLastError());
+        MessageBeep(MB_ICONWARNING);
+    }
+}
+
+void PersonalAppShelfRemove(size_t index) {
+    auto items = GetSettingsCopy().appShelfItems;
+    if (index >= items.size()) return;
+    items.erase(items.begin() + static_cast<std::ptrdiff_t>(index));
+    PersonalAppShelfSave(items);
+}
+
+void PersonalAppShelfMove(size_t index, int direction) {
+    auto items = GetSettingsCopy().appShelfItems;
+    if (index >= items.size()) return;
+    const auto target = static_cast<std::ptrdiff_t>(index) + direction;
+    if (target < 0 || target >= static_cast<std::ptrdiff_t>(items.size())) return;
+    std::swap(items[index], items[static_cast<size_t>(target)]);
+    PersonalAppShelfSave(items);
+}
+
 void PersonalOpenPage(int page, bool mediaActive, const Settings& settings) {
     const int group=PersonalGroup(page);
     if((group==7&&!settings.weather)||(group==2&&!settings.hardwareMonitorModule)||
@@ -13123,8 +13737,8 @@ static void PersonalDismissSurface(HWND hwnd, bool gameStrip) {
     g_layoutDirty = true;
 }
 void AppendPersonalPages(HMENU menu,bool mediaActive,const Settings& settings) {
-    const int pages[]={3,0,7,2,6,10,12,5,11,8,4,13};
-    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы"),PersonalLabel(L"Quick Settings",L"Быстрые настройки")};
+    const int pages[]={3,0,7,2,6,10,12,5,11,8,4,13,14,15};
+    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы"),PersonalLabel(L"Quick Settings",L"Быстрые настройки"),PersonalLabel(L"Screen Toolkit",L"Инструменты экрана"),PersonalLabel(L"App Shelf",L"Полка приложений")};
     for(size_t i=0;i<ARRAYSIZE(pages);++i) {
         const int page=pages[i],group=PersonalGroup(page);
         if((group==7&&!settings.weather)||(group==2&&!settings.hardwareMonitorModule)||
@@ -13139,7 +13753,7 @@ void PersonalPagesMenu(HWND hwnd,bool mediaActive) {
     POINT pt{}; GetCursorPos(&pt);
     const UINT cmd=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
-    if(cmd>=5100 && cmd<=5113) PersonalOpenPage(static_cast<int>(cmd-5100),mediaActive,settings);
+    if(cmd>=5100 && cmd<=5115) PersonalOpenPage(static_cast<int>(cmd-5100),mediaActive,settings);
 }
 void PersonalWeatherMenu(HWND hwnd);
 void PersonalApplyGameCommand(HWND hwnd,UINT cmd);
@@ -13344,7 +13958,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         return;
     }
 
-    if (cmd>=5100 && cmd<=5113) { PersonalOpenPage(static_cast<int>(cmd-5100),personalMedia,personalSettings); return; }
+    if (cmd>=5100 && cmd<=5115) { PersonalOpenPage(static_cast<int>(cmd-5100),personalMedia,personalSettings); return; }
     if (cmd==5008) { PersonalToolsMenu(hwnd); return; }
     if (cmd==5009) { PersonalToolsMenu(hwnd,5); return; }
     if (cmd==5010) { PersonalToolsMenu(hwnd,6); return; }
@@ -17354,6 +17968,60 @@ class Renderer {
             button(left,top+114,w,PersonalLabel(L"Overlay",L"Оверлей"),overlay);
             button(left+w+8,top+114,w,PersonalLabel(L"Hide fullscreen",L"Скрыть в игре"),settings.autoHideFullscreen);
             line(PersonalLabel(L"Click the overlay to exit",L"Нажми на оверлей для выхода"),left,top+151,right-left);
+        } else if(page==14) {
+            line(PersonalLabel(L"Screen Toolkit",L"Инструменты экрана"),left,top+5,right-left,true);
+            const float tileW=(right-left-8)*0.5f;
+            auto toolTile=[&](int row,int col,const wchar_t* title,const wchar_t* detail) {
+                const float x=left+col*(tileW+8);
+                const float y=top+31+row*47;
+                DrawCard(D2D1::RectF(x,y,x+tileW,y+41),9.0f);
+                line(title,x+9,y+5,tileW-18,true);
+                line(detail,x+9,y+22,tileW-18);
+            };
+            toolTile(0,0,PersonalLabel(L"Region screenshot",L"Область"),PersonalLabel(L"Select and save PNG",L"Выделить и сохранить PNG"));
+            toolTile(0,1,PersonalLabel(L"Full screenshot",L"Весь экран"),PersonalLabel(L"Active / all monitors",L"Монитор / все мониторы"));
+            toolTile(1,0,PersonalLabel(L"Color Picker",L"Пипетка"),PersonalLabel(L"HEX · RGB · HSL",L"HEX · RGB · HSL"));
+            toolTile(1,1,PersonalLabel(L"Clean Text",L"Очистка текста"),PersonalLabel(L"Normalize clipboard text",L"Очистить текст буфера"));
+            toolTile(2,0,PersonalLabel(L"OCR",L"OCR"),PersonalLabel(L"Select area or full screen",L"Область или весь экран"));
+            toolTile(2,1,PersonalLabel(L"Open captures",L"Папка снимков"),PersonalLabel(L"Open saved screenshots",L"Открыть сохранённые снимки"));
+            line(PersonalLabel(L"Local processing · no upload",L"Локальная обработка · без отправки"),left+8,top+180,right-left-16);
+        } else if(page==15) {
+            line(PersonalLabel(L"App Shelf",L"Полка приложений"),left,top+5,right-left,true);
+            const float buttonGap = 8.0f;
+            const float buttonWidth = (right-left-buttonGap)*0.5f;
+            DrawCard(D2D1::RectF(left,top+30,left+buttonWidth,top+63),9.0f,true);
+            DrawCard(D2D1::RectF(left+buttonWidth+buttonGap,top+30,right,top+63),9.0f,true);
+            if(g_appShelfDragOver.load()) {
+                DrawCard(D2D1::RectF(left,top+68,right,top+184),10.0f,true);
+                line(PersonalLabel(L"Drop to pin permanently",L"Отпустите, чтобы закрепить"),left+9,top+69,right-left-18,true);
+            }
+            line(PersonalLabel(L"+ Add file / app",L"+ Файл / приложение"),left+9,top+37,buttonWidth-18,true);
+            line(PersonalLabel(L"+ Add folder",L"+ Папка"),left+buttonWidth+buttonGap+9,top+37,buttonWidth-18,true);
+            const int itemCount = static_cast<int>(settings.appShelfItems.size());
+            const int pageCount = std::max(1,(itemCount+kPersonalAppShelfRowsPerPage-1)/kPersonalAppShelfRowsPerPage);
+            const int shelfPage = ClampInt(g_appShelfPage.load(),0,pageCount-1);
+            for(int row=0;row<kPersonalAppShelfRowsPerPage;++row) {
+                const int index=shelfPage*kPersonalAppShelfRowsPerPage+row;
+                const float y=top+kPersonalAppShelfRowTop+row*kPersonalAppShelfRowHeight;
+                const bool present=index<itemCount;
+                DrawCard(D2D1::RectF(left,y,right,y+23.0f),7.0f,present);
+                if(present) {
+                    const std::wstring name=BaseNameFromPath(settings.appShelfItems[static_cast<size_t>(index)]);
+                    line(name,left+8,y+4,right-left-100,true);
+                    line(L"↑",right-76,y+4,18,true);
+                    line(L"↓",right-51,y+4,18,true);
+                    line(L"×",right-27,y+4,18,true);
+                } else {
+                    line(PersonalLabel(L"Drop or add a local file or folder",L"Добавьте локальный файл или папку"),left+8,y+4,right-left-16);
+                }
+            }
+            line(std::to_wstring(shelfPage+1)+L" / "+std::to_wstring(pageCount)+L"   ·   "+
+                 std::to_wstring(itemCount)+L"/"+std::to_wstring(kPersonalAppShelfLimit),
+                 left+8,top+190,right-left-70);
+            if(pageCount>1) {
+                line(L"‹",right-50,top+187,18,true);
+                line(L"›",right-24,top+187,18,true);
+            }
         } else if(page==13) {
             line(PersonalLabel(L"Quick Settings",L"Быстрые настройки"),left,top+5,right-left,true);
             const float tileW=(right-left-8)*0.5f;
@@ -17600,6 +18268,8 @@ class Renderer {
                 DrawPersonalSectionLinks(fullRect,settings,activeTabId);
             });
 
+            if(g_universalDropOver.load(std::memory_order_relaxed))
+                DrawUniversalDropZones(fullRect);
             DrawTabPagination(fullRect, maxTabs);
 
             if (dashFadeLayer) {
@@ -17612,6 +18282,56 @@ class Renderer {
         }
 
         if (haveDashMask) target_->PopLayer(); else target_->PopAxisAlignedClip();
+    }
+
+    void DrawUniversalDropZones(D2D1_RECT_F rect) {
+        const float left=rect.left+18.0f;
+        const float right=rect.right-18.0f;
+        const float top=rect.bottom-88.0f;
+        const float height=68.0f;
+        const float gap=7.0f;
+        const float width=(right-left-gap*3.0f)*0.25f;
+        const int selected=g_universalDropZone.load(std::memory_order_relaxed);
+        const bool trayEnabled=TrayModuleEnabled();
+        const wchar_t* titles[]={
+            trayEnabled?PersonalLabel(L"File Tray",L"Файлы"):PersonalLabel(L"File Tray off",L"Файлы выключены"),
+            PersonalLabel(L"App Shelf",L"Полка"),
+            PersonalLabel(L"Clipboard",L"Буфер"),
+            PersonalLabel(L"ZIP Archive",L"ZIP-архив")
+        };
+        const wchar_t* details[]={
+            trayEnabled?PersonalLabel(L"Temporary",L"Временно"):PersonalLabel(L"Module disabled",L"Модуль выключен"),
+            PersonalLabel(L"Pin items",L"Закрепить"),
+            PersonalLabel(L"Copy file paths",L"Скопировать пути"),
+            PersonalLabel(L"Keep originals",L"Оригиналы останутся")
+        };
+        const wchar_t* heading=PersonalLabel(L"Drop files into…",L"Перетащите файлы в…");
+        if(textFormat_) {
+            target_->DrawTextW(heading,static_cast<UINT32>(wcslen(heading)),textFormat_.Get(),
+                D2D1::RectF(left,top-23.0f,right,top-2.0f),textBrush_.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        for(int i=0;i<4;++i) {
+            const float x=left+i*(width+gap);
+            const D2D1_RECT_F card=D2D1::RectF(x,top,x+width,top+height);
+            DrawCard(card,10.0f);
+            if(selected==i && (i!=0 || trayEnabled)) {
+                ComPtr<ID2D1SolidColorBrush> highlight;
+                if(SUCCEEDED(target_->CreateSolidColorBrush(
+                    WithAlpha(material_.accent,0.95f*settingsOpacity_),&highlight))&&highlight)
+                    target_->DrawRoundedRectangle(D2D1::RoundedRect(card,10.0f,10.0f),highlight.Get(),2.0f);
+            }
+            ID2D1SolidColorBrush* labelBrush=(i==0&&!trayEnabled)?mutedBrush_.Get():textBrush_.Get();
+            if(textFormat_) {
+                target_->DrawTextW(titles[i],static_cast<UINT32>(wcslen(titles[i])),textFormat_.Get(),
+                    D2D1::RectF(card.left+8.0f,card.top+12.0f,card.right-8.0f,card.top+34.0f),
+                    labelBrush,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            if(smallTextFormat_) {
+                target_->DrawTextW(details[i],static_cast<UINT32>(wcslen(details[i])),smallTextFormat_.Get(),
+                    D2D1::RectF(card.left+8.0f,card.top+39.0f,card.right-8.0f,card.bottom-5.0f),
+                    mutedBrush_.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
     }
 
     void DrawGameOverlay(const SharedState& state, D2D1_RECT_F rect, float unused_scale) {
@@ -18407,7 +19127,9 @@ class Renderer {
         }
 
         // Collapsed UI
-        if (collapsedAlpha > 0.01f && mask && layer && !g_trayDragOver.load(std::memory_order_relaxed)) {
+        if (collapsedAlpha > 0.01f && mask && layer &&
+            !g_trayDragOver.load(std::memory_order_relaxed) &&
+            !g_universalDropOver.load(std::memory_order_relaxed)) {
             if (expandedAlpha <= 0.01f && !g_pinnedExpanded.load() && !g_clickExpanded.load()) { ResetTabTransition(); }
             target_->PushLayer(D2D1::LayerParameters(rect, mask.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), collapsedAlpha, nullptr, D2D1_LAYER_OPTIONS_NONE), layer);;
 
@@ -18500,7 +19222,8 @@ class Renderer {
         // resizes. Once fully expanded, the expanded layer takes over (flip animation,
         // source badge). Alpha is eased so switching tabs can't make it pop in.
         {
-            const bool trayDrag = g_trayDragOver.load(std::memory_order_relaxed);
+            const bool trayDrag = g_trayDragOver.load(std::memory_order_relaxed) ||
+                                  g_universalDropOver.load(std::memory_order_relaxed);
             const bool onMediaTab = NormalizedTabIndex(settings) == MediaTabIndex(settings);
             const float targetAlpha = trayDrag ? 0.0f : (onMediaTab ? 1.0f : collapsedAlpha);
 
@@ -22491,7 +23214,7 @@ class Renderer {
                                      D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         DWRITE_TEXT_METRICS tm{};
         if (ui.text.empty()) {
-            auto hint = MakeLineLayout(Loc(L"Search a word or phrase"), textFormat_.Get(), 4096.0f, &tm);
+            auto hint = MakeLineLayout(PersonalLabel(L"Apps, commands, calculations and unit conversions",L"Приложения, команды, вычисления и конвертация единиц"), textFormat_.Get(), 4096.0f, &tm);
             if (hint) {
                 mutedBrush_->SetOpacity(0.50f);
                 target_->DrawTextLayout(D2D1::Point2F(areaLeft + 6.0f, midY - tm.height * 0.5f),
@@ -22540,7 +23263,8 @@ class Renderer {
 
         if (rows.empty()) {
             DWRITE_TEXT_METRICS tm{};
-            auto hint = MakeLineLayout(Loc(L"Type a word or phrase, then press Enter"),
+            auto hint = MakeLineLayout(PersonalLabel(L"Type an app name, command, word or expression, then press Enter",
+                                                     L"Введите приложение, команду, слово или выражение и нажмите Enter"),
                                        smallTextFormat_.Get(), right - left - 8.0f, &tm, true);
             if (hint) {
                 mutedBrush_->SetOpacity(0.60f);
@@ -24056,28 +24780,816 @@ void AddTextToFileTray(const std::wstring& rawText) {
     }
 }
 
-void CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
-    if (text.empty() || !OpenClipboard(hwnd)) {
-        return;
-    }
-    EmptyClipboard();
+bool CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
+    if (text.empty()) return false;
     const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (mem) {
-        void* dst = GlobalLock(mem);
-        if (dst) {
-            memcpy(dst, text.c_str(), bytes);
-            GlobalUnlock(mem);
-            if (!SetClipboardData(CF_UNICODETEXT, mem)) {
-                GlobalFree(mem);
-            }
-        } else {
-            GlobalFree(mem);
-        }
+    if (!mem) return false;
+    void* dst = GlobalLock(mem);
+    if (!dst) {
+        GlobalFree(mem);
+        return false;
     }
+    memcpy(dst, text.c_str(), bytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(hwnd)) {
+        GlobalFree(mem);
+        return false;
+    }
+    EmptyClipboard();
+    const bool copied = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+    if (copied) mem = nullptr;  // ownership transferred to the clipboard
     CloseClipboard();
+    if (mem) GlobalFree(mem);
+    return copied;
 }
 
+
+// ── Local Screen Toolkit: capture, Color Picker and Clean Text ────────────────
+struct ScreenCaptureOverlayState {
+    HWND window = nullptr;
+    std::vector<BYTE> pixels;  // top-down BGRA, captured before the overlay appears
+    BITMAPINFO bmi{};
+    int width = 0;
+    int height = 0;
+    int screenLeft = 0;
+    int screenTop = 0;
+    POINT start{};
+    POINT cursor{};
+    RECT selection{};
+    bool selecting = false;
+    bool colorMode = false;
+    bool ocrMode = false;
+    bool restoreIsland = false;
+};
+static ScreenCaptureOverlayState* g_screenCaptureOverlay = nullptr;
+static constexpr wchar_t kScreenCaptureOverlayClass[] = L"DynamicIslandPersonal.ScreenToolkitOverlay";
+
+void PersonalShowToolStatus(const std::wstring& title, const std::wstring& body) {
+    {
+        std::lock_guard lock(g_stateMutex);
+        g_state.notification.active = true;
+        g_state.notification.app = L"Dynamic Island";
+        g_state.notification.title = title;
+        g_state.notification.body = body;
+        g_state.notification.expiresAt = NowSeconds() + 6.0;
+    }
+    TriggerNudge();
+    g_layoutDirty = true;
+}
+
+bool PersonalCaptureRect(const RECT& rect, std::vector<BYTE>* pixels, int* width, int* height) {
+    if (!pixels || !width || !height) return false;
+    const int w = rect.right - rect.left;
+    const int h = rect.bottom - rect.top;
+    if (w <= 0 || h <= 0 || static_cast<uint64_t>(w) * h > 100000000ull) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC memory = CreateCompatibleDC(screen);
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!memory || !bitmap || !bits) {
+        if (bitmap) DeleteObject(bitmap);
+        if (memory) DeleteDC(memory);
+        ReleaseDC(nullptr, screen);
+        return false;
+    }
+    HGDIOBJ previous = SelectObject(memory, bitmap);
+    const BOOL copied = BitBlt(memory, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY | CAPTUREBLT);
+    if (copied) {
+        const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        pixels->assign(static_cast<const BYTE*>(bits), static_cast<const BYTE*>(bits) + bytes);
+    }
+    if (previous) SelectObject(memory, previous);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    if (!copied) return false;
+    *width = w;
+    *height = h;
+    return true;
+}
+
+bool PersonalSavePng(const std::wstring& path, int width, int height,
+                     const std::vector<BYTE>& pixels) {
+    if (width <= 0 || height <= 0 ||
+        pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4) return false;
+
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninitialize = SUCCEEDED(init);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
+
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    ComPtr<IWICStream> stream;
+    if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+    if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> options;
+    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, &options);
+    if (SUCCEEDED(hr)) hr = frame->Initialize(options.Get());
+    if (SUCCEEDED(hr)) hr = frame->SetSize(static_cast<UINT>(width), static_cast<UINT>(height));
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+    if (SUCCEEDED(hr) && format != GUID_WICPixelFormat32bppBGRA) hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    if (SUCCEEDED(hr)) hr = frame->WritePixels(static_cast<UINT>(height),
+        static_cast<UINT>(width * 4), static_cast<UINT>(pixels.size()),
+        const_cast<BYTE*>(pixels.data()));
+    if (SUCCEEDED(hr)) hr = frame->Commit();
+    if (SUCCEEDED(hr)) hr = encoder->Commit();
+    if (uninitialize) CoUninitialize();
+    return SUCCEEDED(hr);
+}
+
+bool PersonalCopyDibToClipboard(HWND owner, int width, int height,
+                                const std::vector<BYTE>& pixels) {
+    if (width <= 0 || height <= 0 ||
+        pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4) return false;
+    const size_t imageBytes = pixels.size();
+    const size_t totalBytes = sizeof(BITMAPINFOHEADER) + imageBytes;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
+    if (!memory) return false;
+    auto* destination = static_cast<BYTE*>(GlobalLock(memory));
+    if (!destination) {
+        GlobalFree(memory);
+        return false;
+    }
+    BITMAPINFOHEADER header{};
+    header.biSize = sizeof(BITMAPINFOHEADER);
+    header.biWidth = width;
+    header.biHeight = height;  // CF_DIB is bottom-up; convert rows below.
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    header.biCompression = BI_RGB;
+    header.biSizeImage = static_cast<DWORD>(imageBytes);
+    memcpy(destination, &header, sizeof(header));
+    BYTE* output = destination + sizeof(header);
+    const size_t stride = static_cast<size_t>(width) * 4;
+    for (int y = 0; y < height; ++y) {
+        memcpy(output + static_cast<size_t>(height - 1 - y) * stride,
+               pixels.data() + static_cast<size_t>(y) * stride, stride);
+    }
+    GlobalUnlock(memory);
+    if (!OpenClipboard(owner)) {
+        GlobalFree(memory);
+        return false;
+    }
+    EmptyClipboard();
+    const bool copied = SetClipboardData(CF_DIB, memory) != nullptr;
+    if (copied) memory = nullptr;
+    CloseClipboard();
+    if (memory) GlobalFree(memory);
+    return copied;
+}
+
+std::wstring PersonalScreenshotFolder() {
+    PWSTR known = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Pictures, KF_FLAG_CREATE, nullptr, &known)) || !known) return {};
+    std::wstring folder = std::wstring(known) + L"\\Screenshots\\Dynamic Island";
+    CoTaskMemFree(known);
+    if (SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr) != ERROR_SUCCESS) {
+        const DWORD attributes = GetFileAttributesW(folder.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    }
+    return folder;
+}
+
+bool PersonalSaveScreenshotPixels(HWND owner, const std::vector<BYTE>& source,
+                                  int sourceWidth, int sourceHeight, RECT crop) {
+    crop.left = std::max<LONG>(0, std::min<LONG>(crop.left, sourceWidth));
+    crop.right = std::max<LONG>(0, std::min<LONG>(crop.right, sourceWidth));
+    crop.top = std::max<LONG>(0, std::min<LONG>(crop.top, sourceHeight));
+    crop.bottom = std::max<LONG>(0, std::min<LONG>(crop.bottom, sourceHeight));
+    if (crop.right <= crop.left || crop.bottom <= crop.top) return false;
+    const int width = crop.right - crop.left;
+    const int height = crop.bottom - crop.top;
+    const size_t sourceStride = static_cast<size_t>(sourceWidth) * 4;
+    const size_t targetStride = static_cast<size_t>(width) * 4;
+    if (source.size() != sourceStride * static_cast<size_t>(sourceHeight)) return false;
+
+    std::vector<BYTE> cropped(targetStride * static_cast<size_t>(height));
+    for (int y = 0; y < height; ++y) {
+        memcpy(cropped.data() + static_cast<size_t>(y) * targetStride,
+               source.data() + static_cast<size_t>(crop.top + y) * sourceStride +
+                   static_cast<size_t>(crop.left) * 4,
+               targetStride);
+    }
+
+    const std::wstring folder = PersonalScreenshotFolder();
+    if (folder.empty()) return false;
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    wchar_t fileName[96]{};
+    swprintf_s(fileName, L"Screenshot_%04u%02u%02u_%02u%02u%02u.png",
+               time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond);
+    std::wstring path = folder + L"\\" + fileName;
+    for (int suffix = 1; GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES && suffix < 1000; ++suffix) {
+        wchar_t candidate[120]{};
+        swprintf_s(candidate, L"Screenshot_%04u%02u%02u_%02u%02u%02u_%d.png",
+                   time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond, suffix);
+        path = folder + L"\\" + candidate;
+    }
+
+    if (!PersonalSavePng(path, width, height, cropped)) return false;
+    const bool copied = PersonalCopyDibToClipboard(owner, width, height, cropped);
+    PersonalShowToolStatus(PersonalLabel(L"Screenshot ready", L"Скриншот готов"),
+        BaseNameFromPath(path) + (copied ? L" · copied to clipboard" : L" · saved; clipboard unavailable"));
+    return true;
+}
+
+void PersonalQueueScreenshotSave(HWND owner, std::vector<BYTE> source,
+                                 int sourceWidth, int sourceHeight, RECT crop) {
+    const bool started=StartBackground([owner,source=std::move(source),sourceWidth,sourceHeight,crop]() mutable {
+        if(!PersonalSaveScreenshotPixels(owner,source,sourceWidth,sourceHeight,crop)) {
+            PersonalShowToolStatus(PersonalLabel(L"Screenshot failed",L"Не удалось сохранить скриншот"),
+                PersonalLabel(L"Could not write the PNG file.",L"Не удалось записать PNG-файл."));
+        }
+    });
+    if(!started) {
+        MessageBeep(MB_ICONWARNING);
+        PersonalShowToolStatus(PersonalLabel(L"Screenshot unavailable",L"Скриншот недоступен"),
+            PersonalLabel(L"Background worker could not be started.",L"Не удалось запустить фоновую задачу."));
+    }
+}
+
+void PersonalCaptureScreen(HWND owner, bool allMonitors) {
+    RECT rect{};
+    if (allMonitors) {
+        rect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        rect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        rect.right = rect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        rect.bottom = rect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    } else {
+        HMONITOR monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(monitor, &info)) {
+            MessageBeep(MB_ICONWARNING);
+            return;
+        }
+        rect = info.rcMonitor;
+    }
+
+    const bool restoreIsland = g_hwnd && IsWindowVisible(g_hwnd) &&
+        !g_manuallyHidden.load() && !g_autoHiddenParked.load();
+    if (restoreIsland) {
+        ShowWindow(g_hwnd, SW_HIDE);
+        DwmFlush();
+    }
+    std::vector<BYTE> pixels;
+    int width = 0, height = 0;
+    const bool captured = PersonalCaptureRect(rect, &pixels, &width, &height);
+    if (restoreIsland && IsWindow(g_hwnd)) {
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+        g_layoutDirty = true;
+    }
+    if (captured) {
+        PersonalQueueScreenshotSave(g_hwnd,std::move(pixels),width,height,RECT{0,0,width,height});
+    } else {
+        MessageBeep(MB_ICONWARNING);
+        PersonalShowToolStatus(PersonalLabel(L"Screenshot failed", L"Не удалось сделать скриншот"),
+                               PersonalLabel(L"Windows could not capture or save this display.", L"Windows не смогла захватить или сохранить экран."));
+    }
+}
+
+void PersonalCleanClipboardText(HWND owner) {
+    std::wstring raw = ReadClipboardText(owner);
+    if (raw.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    std::wstring clean;
+    clean.reserve(raw.size());
+    bool previousSpace = false;
+    int consecutiveNewlines = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        wchar_t ch = raw[i];
+        if (ch == L'\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == L'\n') ++i;
+            ch = L'\n';
+        }
+        if (ch == L'\t') ch = L' ';
+        if (ch == L'\n') {
+            while (!clean.empty() && clean.back() == L' ') clean.pop_back();
+            if (++consecutiveNewlines <= 2) clean.push_back(L'\n');
+            previousSpace = false;
+            continue;
+        }
+        consecutiveNewlines = 0;
+        if (ch < 0x20 && ch != L' ') continue;
+        if (ch == L' ') {
+            if (previousSpace || clean.empty() || clean.back() == L'\n') continue;
+            previousSpace = true;
+        } else {
+            previousSpace = false;
+        }
+        clean.push_back(ch);
+    }
+    while (!clean.empty() && (clean.back() == L' ' || clean.back() == L'\n')) clean.pop_back();
+    if (clean.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    if(!CopyTextToClipboard(owner,clean)) {
+        PersonalShowToolStatus(PersonalLabel(L"Clipboard unavailable",L"Буфер обмена недоступен"),
+            PersonalLabel(L"Text was cleaned but Windows did not accept the clipboard update.",L"Текст очищен, но Windows не приняла обновление буфера обмена."));
+        return;
+    }
+    PersonalShowToolStatus(PersonalLabel(L"Text cleaned", L"Текст очищен"),
+                           std::to_wstring(clean.size()) + L" characters · copied to clipboard");
+}
+
+
+bool PersonalStartScreenOverlay(HWND owner, bool colorMode, bool ocrMode);
+
+bool PersonalCropPixels(const std::vector<BYTE>& source, int sourceWidth, int sourceHeight,
+                        RECT crop, std::vector<BYTE>* output, int* outputWidth, int* outputHeight) {
+    if (!output || !outputWidth || !outputHeight || sourceWidth <= 0 || sourceHeight <= 0) return false;
+    crop.left = std::max<LONG>(0, std::min<LONG>(crop.left, sourceWidth));
+    crop.right = std::max<LONG>(0, std::min<LONG>(crop.right, sourceWidth));
+    crop.top = std::max<LONG>(0, std::min<LONG>(crop.top, sourceHeight));
+    crop.bottom = std::max<LONG>(0, std::min<LONG>(crop.bottom, sourceHeight));
+    if (crop.right <= crop.left || crop.bottom <= crop.top) return false;
+    const int width = crop.right-crop.left, height = crop.bottom-crop.top;
+    const size_t sourceStride = static_cast<size_t>(sourceWidth)*4;
+    const size_t targetStride = static_cast<size_t>(width)*4;
+    if (source.size() != sourceStride*static_cast<size_t>(sourceHeight)) return false;
+    output->resize(targetStride*static_cast<size_t>(height));
+    for (int y=0;y<height;++y) {
+        memcpy(output->data()+static_cast<size_t>(y)*targetStride,
+               source.data()+static_cast<size_t>(crop.top+y)*sourceStride+static_cast<size_t>(crop.left)*4,
+               targetStride);
+    }
+    *outputWidth=width; *outputHeight=height;
+    return true;
+}
+
+void PersonalRunOcr(HWND owner, std::vector<BYTE> pixels, int width, int height) {
+#if DYNAMIC_ISLAND_HAS_LOCAL_OCR
+    if (pixels.empty() || width<=0 || height<=0) return;
+    const bool started=StartBackground([owner,pixels=std::move(pixels),width,height]() mutable {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            using namespace winrt::Windows::Graphics::Imaging;
+            using namespace winrt::Windows::Media::Ocr;
+            using namespace winrt::Windows::Storage::Streams;
+
+            OcrEngine engine=OcrEngine::TryCreateFromUserProfileLanguages();
+            if (!engine) {
+                PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+                    PersonalLabel(L"Install a Windows OCR language pack in Language settings.",L"Установите языковой пакет OCR в настройках языка Windows."));
+                winrt::uninit_apartment();
+                return;
+            }
+            const int maxDimension=engine.MaxImageDimension();
+            if(maxDimension>0 && (width>maxDimension || height>maxDimension)) {
+                const double scale=std::min(static_cast<double>(maxDimension)/width,
+                                            static_cast<double>(maxDimension)/height);
+                const int resizedWidth=std::max(1,static_cast<int>(std::lround(width*scale)));
+                const int resizedHeight=std::max(1,static_cast<int>(std::lround(height*scale)));
+                std::vector<BYTE> resized(static_cast<size_t>(resizedWidth)*resizedHeight*4);
+                for(int y=0;y<resizedHeight;++y) {
+                    const int sourceY=std::min(height-1,static_cast<int>(y/scale));
+                    for(int x=0;x<resizedWidth;++x) {
+                        const int sourceX=std::min(width-1,static_cast<int>(x/scale));
+                        const size_t sourceOffset=(static_cast<size_t>(sourceY)*width+sourceX)*4;
+                        const size_t targetOffset=(static_cast<size_t>(y)*resizedWidth+x)*4;
+                        memcpy(resized.data()+targetOffset,pixels.data()+sourceOffset,4);
+                    }
+                }
+                pixels.swap(resized);
+                width=resizedWidth;
+                height=resizedHeight;
+            }
+            DataWriter writer;
+            writer.WriteBytes(winrt::array_view<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(pixels.data()),
+                reinterpret_cast<const uint8_t*>(pixels.data()+pixels.size())));
+            IBuffer buffer=writer.DetachBuffer();
+            SoftwareBitmap bitmap(BitmapPixelFormat::Bgra8,width,height,BitmapAlphaMode::Ignore);
+            bitmap.CopyFromBuffer(buffer);
+
+            OcrResult result=engine.RecognizeAsync(bitmap).get();
+            std::wstring text=result.Text().c_str();
+            bitmap.Close();
+            winrt::uninit_apartment();
+            if (text.empty()) {
+                PersonalShowToolStatus(PersonalLabel(L"No text found",L"Текст не найден"),
+                    PersonalLabel(L"Try a larger or sharper selection.",L"Попробуйте выбрать область больше или чётче."));
+                return;
+            }
+            const bool copied=CopyTextToClipboard(owner,text);
+            PersonalShowToolStatus(PersonalLabel(L"OCR complete",L"OCR завершён"),
+                std::to_wstring(text.size())+L" characters"+(copied?L" · copied to clipboard":L" · clipboard unavailable"));
+        } catch (const winrt::hresult_error& error) {
+            try { winrt::uninit_apartment(); } catch (...) {}
+            PersonalShowToolStatus(PersonalLabel(L"OCR failed",L"Ошибка OCR"),
+                std::wstring(error.message().c_str()));
+        } catch (...) {
+            try { winrt::uninit_apartment(); } catch (...) {}
+            PersonalShowToolStatus(PersonalLabel(L"OCR failed",L"Ошибка OCR"),
+                PersonalLabel(L"Windows OCR could not process this image.",L"Windows OCR не смог обработать изображение."));
+        }
+    });
+    if (!started) PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+        PersonalLabel(L"Background worker could not be started.",L"Не удалось запустить фоновую задачу."));
+#else
+    (void)owner; (void)pixels; (void)width; (void)height;
+    PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+        PersonalLabel(L"This Windows SDK does not provide the OCR headers.",L"В используемом Windows SDK отсутствуют заголовки OCR."));
+#endif
+}
+
+void PersonalStartOcr(HWND owner, bool wholeScreen) {
+    if (!wholeScreen) {
+        if (!PersonalStartScreenOverlay(owner,false,true)) {
+            MessageBeep(MB_ICONWARNING);
+            PersonalShowToolStatus(PersonalLabel(L"OCR unavailable",L"OCR недоступен"),
+                PersonalLabel(L"Could not open the selection overlay.",L"Не удалось открыть окно выделения."));
+        }
+        return;
+    }
+    RECT rect{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};
+    rect.right=rect.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    rect.bottom=rect.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const bool restoreIsland=g_hwnd&&IsWindowVisible(g_hwnd)&&!g_manuallyHidden.load()&&!g_autoHiddenParked.load();
+    if(restoreIsland){ShowWindow(g_hwnd,SW_HIDE);DwmFlush();}
+    std::vector<BYTE> pixels; int width=0,height=0;
+    const bool captured=PersonalCaptureRect(rect,&pixels,&width,&height);
+    if(restoreIsland&&IsWindow(g_hwnd)){ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);g_layoutDirty=true;}
+    if(captured) PersonalRunOcr(g_hwnd,std::move(pixels),width,height);
+    else PersonalShowToolStatus(PersonalLabel(L"OCR capture failed",L"Не удалось захватить экран"),
+        PersonalLabel(L"Windows could not capture the virtual desktop.",L"Windows не смогла захватить виртуальный экран."));
+}
+
+void PersonalOpenScreenshotFolder() {
+    const std::wstring folder=PersonalScreenshotFolder();
+    if(folder.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    ShellExecuteW(nullptr,L"open",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+}
+
+void PersonalColorPickerFinish(HWND owner, ScreenCaptureOverlayState* state) {
+    if (!state || state->width <= 0 || state->height <= 0) return;
+    const int x = std::max(0, std::min(state->cursor.x, state->width - 1));
+    const int y = std::max(0, std::min(state->cursor.y, state->height - 1));
+    const size_t offset = (static_cast<size_t>(y) * state->width + x) * 4;
+    const int red = state->pixels[offset + 2];
+    const int green = state->pixels[offset + 1];
+    const int blue = state->pixels[offset + 0];
+
+    const double r = red / 255.0, g = green / 255.0, b = blue / 255.0;
+    const double maximum = std::max(r, std::max(g, b));
+    const double minimum = std::min(r, std::min(g, b));
+    const double delta = maximum - minimum;
+    const double lightness = (maximum + minimum) * 0.5;
+    double hue = 0.0, saturation = 0.0;
+    if (delta > 0.000001) {
+        saturation = delta / (1.0 - std::fabs(2.0 * lightness - 1.0));
+        if (maximum == r) hue = 60.0 * std::fmod((g - b) / delta, 6.0);
+        else if (maximum == g) hue = 60.0 * ((b - r) / delta + 2.0);
+        else hue = 60.0 * ((r - g) / delta + 4.0);
+        if (hue < 0.0) hue += 360.0;
+    }
+    wchar_t hex[16]{}, rgb[64]{}, hsl[64]{};
+    swprintf_s(hex, L"#%02X%02X%02X", red, green, blue);
+    swprintf_s(rgb, L"RGB(%d, %d, %d)", red, green, blue);
+    swprintf_s(hsl, L"HSL(%.0f, %.0f%%, %.0f%%)", hue, saturation * 100.0, lightness * 100.0);
+    const bool copied=CopyTextToClipboard(owner,hex);
+    PersonalShowToolStatus(copied?PersonalLabel(L"Color copied",L"Цвет скопирован"):PersonalLabel(L"Color selected",L"Цвет выбран"),
+                           std::wstring(hex) + L" · " + rgb + L" · " + hsl +
+                           (copied?L" · HEX copied":L" · clipboard unavailable"));
+}
+
+void PersonalScreenOverlayRestoreIsland(ScreenCaptureOverlayState* state) {
+    if (state && state->restoreIsland && g_hwnd && IsWindow(g_hwnd) &&
+        !g_manuallyHidden.load() && !g_autoHiddenParked.load()) {
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+        g_layoutDirty = true;
+    }
+}
+
+LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<ScreenCaptureOverlayState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+        state = static_cast<ScreenCaptureOverlayState*>(create->lpCreateParams);
+        state->window = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    }
+    if (!state) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return TRUE;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(hwnd, &paint);
+            StretchDIBits(dc, 0, 0, state->width, state->height,
+                          0, 0, state->width, state->height,
+                          state->pixels.data(), &state->bmi, DIB_RGB_COLORS, SRCCOPY);
+
+            HDC blackDc = CreateCompatibleDC(dc);
+            HBITMAP blackBitmap = blackDc ? CreateCompatibleBitmap(dc, state->width, state->height) : nullptr;
+            HGDIOBJ oldBlack = (blackDc && blackBitmap) ? SelectObject(blackDc, blackBitmap) : nullptr;
+            if (blackDc && blackBitmap) {
+                PatBlt(blackDc, 0, 0, state->width, state->height, BLACKNESS);
+                BLENDFUNCTION blend{AC_SRC_OVER, 0, static_cast<BYTE>(state->colorMode ? 72 : 128), 0};
+                AlphaBlend(dc, 0, 0, state->width, state->height,
+                           blackDc, 0, 0, state->width, state->height, blend);
+            }
+            if (oldBlack) SelectObject(blackDc, oldBlack);
+            if (blackBitmap) DeleteObject(blackBitmap);
+            if (blackDc) DeleteDC(blackDc);
+
+            if (!state->colorMode && state->selecting) {
+                RECT selection = state->selection;
+                if (selection.right > selection.left && selection.bottom > selection.top) {
+                    StretchDIBits(dc, selection.left, selection.top,
+                        selection.right-selection.left, selection.bottom-selection.top,
+                        selection.left, selection.top,
+                        selection.right-selection.left, selection.bottom-selection.top,
+                        state->pixels.data(), &state->bmi, DIB_RGB_COLORS, SRCCOPY);
+                    HPEN pen = CreatePen(PS_SOLID, 2, RGB(255,255,255));
+                    HGDIOBJ oldPen = SelectObject(dc, pen);
+                    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                    Rectangle(dc, selection.left, selection.top, selection.right, selection.bottom);
+                    SelectObject(dc, oldBrush);
+                    SelectObject(dc, oldPen);
+                    DeleteObject(pen);
+                    wchar_t sizeText[64]{};
+                    swprintf_s(sizeText, L"%d × %d", selection.right-selection.left, selection.bottom-selection.top);
+                    RECT label{selection.left+8, selection.top+8, selection.left+180, selection.top+34};
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, RGB(255,255,255));
+                    DrawTextW(dc, sizeText, -1, &label, DT_LEFT|DT_TOP|DT_NOPREFIX);
+                }
+            }
+
+            if (state->colorMode) {
+                const int cell = 9, grid = 9, loupe = cell * grid;
+                const int x0 = std::max(8, std::min(state->cursor.x + 22, state->width - loupe - 8));
+                const int y0 = std::max(8, std::min(state->cursor.y + 22, state->height - loupe - 42));
+                for (int gy = 0; gy < grid; ++gy) {
+                    for (int gx = 0; gx < grid; ++gx) {
+                        const int sx = std::max(0, std::min(state->cursor.x + gx - grid/2, state->width-1));
+                        const int sy = std::max(0, std::min(state->cursor.y + gy - grid/2, state->height-1));
+                        const size_t pos = (static_cast<size_t>(sy)*state->width+sx)*4;
+                        const COLORREF color = RGB(state->pixels[pos+2],state->pixels[pos+1],state->pixels[pos]);
+                        SetDCBrushColor(dc, color);
+                        RECT cellRect{x0+gx*cell,y0+gy*cell,x0+(gx+1)*cell,y0+(gy+1)*cell};
+                        FillRect(dc, &cellRect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                    }
+                }
+                HPEN pen = CreatePen(PS_SOLID, 2, RGB(255,255,255));
+                HGDIOBJ oldPen = SelectObject(dc, pen);
+                HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                Rectangle(dc, x0, y0, x0+loupe, y0+loupe);
+                SelectObject(dc, oldBrush);
+                SelectObject(dc, oldPen);
+                DeleteObject(pen);
+                const int sx = std::max(0, std::min(state->cursor.x,state->width-1));
+                const int sy = std::max(0, std::min(state->cursor.y,state->height-1));
+                const size_t pos = (static_cast<size_t>(sy)*state->width+sx)*4;
+                wchar_t colorText[48]{};
+                swprintf_s(colorText,L"#%02X%02X%02X",state->pixels[pos+2],state->pixels[pos+1],state->pixels[pos]);
+                RECT textRect{x0,y0+loupe+5,x0+loupe+80,y0+loupe+31};
+                SetBkMode(dc,TRANSPARENT);
+                SetTextColor(dc,RGB(255,255,255));
+                DrawTextW(dc,colorText,-1,&textRect,DT_LEFT|DT_TOP|DT_NOPREFIX);
+            } else if (!state->selecting) {
+                RECT label{18,18,620,54};
+                SetBkMode(dc,TRANSPARENT);
+                SetTextColor(dc,RGB(255,255,255));
+                const wchar_t* instruction = state->ocrMode
+                    ? PersonalLabel(L"Select text area · Enter to recognize · Esc to cancel",
+                                    L"Выделите текст · Enter — распознать · Esc — отмена")
+                    : PersonalLabel(L"Drag to select · Enter to save · Esc to cancel",
+                                    L"Выделите область · Enter — сохранить · Esc — отмена");
+                DrawTextW(dc,instruction,-1,&label,DT_LEFT|DT_TOP|DT_NOPREFIX);
+            }
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+        case WM_LBUTTONDOWN:
+            if (state->colorMode) {
+                state->cursor = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                SetCapture(hwnd);
+                return 0;
+            }
+            state->selecting = true;
+            state->start = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            state->cursor = state->start;
+            state->selection = RECT{state->start.x,state->start.y,state->start.x,state->start.y};
+            SetCapture(hwnd);
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        case WM_MOUSEMOVE:
+            if(state->colorMode) {
+                const POINT oldCursor=state->cursor;
+                state->cursor=POINT{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+                auto loupeRect=[&](POINT point) {
+                    const int size=9*9;
+                    const int x=std::max(8,std::min(point.x+22,state->width-size-8));
+                    const int y=std::max(8,std::min(point.y+22,state->height-size-42));
+                    return RECT{x,y,x+size+80,y+size+32};
+                };
+                RECT oldRect=loupeRect(oldCursor),newRect=loupeRect(state->cursor);
+                InvalidateRect(hwnd,&oldRect,FALSE);
+                InvalidateRect(hwnd,&newRect,FALSE);
+                return 0;
+            }
+            state->cursor = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (state->selecting) {
+                state->selection = RECT{
+                    std::min(state->start.x,state->cursor.x),
+                    std::min(state->start.y,state->cursor.y),
+                    std::max(state->start.x,state->cursor.x),
+                    std::max(state->start.y,state->cursor.y)};
+            }
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        case WM_LBUTTONUP:
+            state->cursor = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (state->colorMode) {
+                ReleaseCapture();
+                PersonalColorPickerFinish(hwnd,state);
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (state->ocrMode) {
+                ReleaseCapture();
+                RECT selection{
+                    std::min(state->start.x,state->cursor.x),
+                    std::min(state->start.y,state->cursor.y),
+                    std::max(state->start.x,state->cursor.x),
+                    std::max(state->start.y,state->cursor.y)};
+                std::vector<BYTE> crop;
+                int cropWidth=0,cropHeight=0;
+                if(selection.right-selection.left>=4&&selection.bottom-selection.top>=4&&
+                   PersonalCropPixels(state->pixels,state->width,state->height,selection,&crop,&cropWidth,&cropHeight)) {
+                    PersonalRunOcr(g_hwnd,std::move(crop),cropWidth,cropHeight);
+                } else {
+                    MessageBeep(MB_ICONWARNING);
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (state->selecting) {
+                state->selection = RECT{
+                    std::min(state->start.x,state->cursor.x),
+                    std::min(state->start.y,state->cursor.y),
+                    std::max(state->start.x,state->cursor.x),
+                    std::max(state->start.y,state->cursor.y)};
+                state->selecting = false;
+                ReleaseCapture();
+                if (state->selection.right-state->selection.left >= 4 &&
+                    state->selection.bottom-state->selection.top >= 4) {
+                    PersonalQueueScreenshotSave(g_hwnd,std::move(state->pixels),state->width,state->height,state->selection);
+                    DestroyWindow(hwnd);
+                } else {
+                    InvalidateRect(hwnd,nullptr,FALSE);
+                }
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (wp == VK_RETURN && !state->colorMode) {
+                if (state->selection.right-state->selection.left >= 4 &&
+                    state->selection.bottom-state->selection.top >= 4) {
+                    if (state->ocrMode) {
+                        std::vector<BYTE> crop;
+                        int cropWidth=0,cropHeight=0;
+                        if(PersonalCropPixels(state->pixels,state->width,state->height,state->selection,&crop,&cropWidth,&cropHeight))
+                            PersonalRunOcr(g_hwnd,std::move(crop),cropWidth,cropHeight);
+                    } else {
+                        PersonalQueueScreenshotSave(g_hwnd,std::move(state->pixels),state->width,state->height,state->selection);
+                    }
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            if (wp == VK_RETURN && state->colorMode) {
+                PersonalColorPickerFinish(hwnd,state);
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        case WM_RBUTTONDOWN:
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
+            if (g_screenCaptureOverlay == state) g_screenCaptureOverlay = nullptr;
+            PersonalScreenOverlayRestoreIsland(state);
+            delete state;
+            return DefWindowProcW(hwnd,msg,wp,lp);
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+bool PersonalStartScreenOverlay(HWND owner, bool colorMode, bool ocrMode) {
+    if (g_screenCaptureOverlay) return false;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = PersonalScreenOverlayProc;
+    wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
+    wc.lpszClassName = kScreenCaptureOverlayClass;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+
+    auto state = std::make_unique<ScreenCaptureOverlayState>();
+    state->colorMode = colorMode;
+    state->ocrMode = ocrMode;
+    state->screenLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    state->screenTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    RECT virtualRect{state->screenLeft,state->screenTop,
+        state->screenLeft+GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        state->screenTop+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+    state->restoreIsland = g_hwnd && IsWindowVisible(g_hwnd) &&
+        !g_manuallyHidden.load() && !g_autoHiddenParked.load();
+    if (state->restoreIsland) {
+        ShowWindow(g_hwnd,SW_HIDE);
+        DwmFlush();
+    }
+    if (!PersonalCaptureRect(virtualRect,&state->pixels,&state->width,&state->height)) {
+        PersonalScreenOverlayRestoreIsland(state.get());
+        return false;
+    }
+    state->bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    state->bmi.bmiHeader.biWidth = state->width;
+    state->bmi.bmiHeader.biHeight = -state->height;
+    state->bmi.bmiHeader.biPlanes = 1;
+    state->bmi.bmiHeader.biBitCount = 32;
+    state->bmi.bmiHeader.biCompression = BI_RGB;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    state->cursor = POINT{cursor.x-state->screenLeft,cursor.y-state->screenTop};
+
+    ScreenCaptureOverlayState* raw = state.release();
+    g_screenCaptureOverlay = raw;
+    HWND overlay = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,
+        kScreenCaptureOverlayClass,
+        colorMode ? PersonalLabel(L"Color Picker",L"Пипетка") : PersonalLabel(L"Screen Capture",L"Снимок экрана"),
+        WS_POPUP, virtualRect.left,virtualRect.top,
+        virtualRect.right-virtualRect.left,virtualRect.bottom-virtualRect.top,
+        nullptr,nullptr,GetModuleHandleW(nullptr),raw);
+    if (!overlay) {
+        if (g_screenCaptureOverlay == raw) {
+            g_screenCaptureOverlay = nullptr;
+            PersonalScreenOverlayRestoreIsland(raw);
+            delete raw;
+        }
+        return false;
+    }
+    ShowWindow(overlay,SW_SHOW);
+    SetForegroundWindow(overlay);
+    SetFocus(overlay);
+    InvalidateRect(overlay,nullptr,FALSE);
+    (void)owner;
+    return true;
+}
+
+void PersonalStartRegionScreenshot(HWND owner) {
+    if (!PersonalStartScreenOverlay(owner,false,false)) {
+        MessageBeep(MB_ICONWARNING);
+        PersonalShowToolStatus(PersonalLabel(L"Capture unavailable",L"Захват недоступен"),
+                               PersonalLabel(L"Could not open the selection overlay.",L"Не удалось открыть окно выделения."));
+    }
+}
+
+void PersonalStartColorPicker(HWND owner) {
+    if (!PersonalStartScreenOverlay(owner,true,false)) {
+        MessageBeep(MB_ICONWARNING);
+        PersonalShowToolStatus(PersonalLabel(L"Color Picker unavailable",L"Пипетка недоступна"),
+                               PersonalLabel(L"Could not open the color picker.",L"Не удалось открыть пипетку."));
+    }
+}
+
+ 
 // Pastes whatever is on the clipboard into the tray: copied files first
 // (as references), otherwise copied text.
 void PasteIntoFileTray(HWND hwnd) {
@@ -24345,6 +25857,317 @@ bool ExtractDropText(IDataObject* data, std::wstring* out) {
 
 // Receives drags while they are still hovering, which is what lets the island
 // expand onto the File Tray *before* the drop.
+
+// ── Local file clipboard and ZIP (store-only, standards-compliant ZIP32) ──────
+bool PersonalCopyPathsToClipboard(const std::vector<std::wstring>& paths) {
+    if(paths.empty()) return false;
+    size_t chars=1;
+    for(const auto& path:paths) chars+=path.size()+1;
+    if(chars>(SIZE_MAX-sizeof(DROPFILES))/sizeof(wchar_t)) return false;
+    const size_t bytes=sizeof(DROPFILES)+chars*sizeof(wchar_t);
+    HGLOBAL memory=GlobalAlloc(GMEM_MOVEABLE,bytes);
+    if(!memory) return false;
+    auto* data=static_cast<BYTE*>(GlobalLock(memory));
+    if(!data) { GlobalFree(memory); return false; }
+    DROPFILES header{};
+    header.pFiles=sizeof(DROPFILES);
+    header.fWide=TRUE;
+    memcpy(data,&header,sizeof(header));
+    wchar_t* destination=reinterpret_cast<wchar_t*>(data+sizeof(DROPFILES));
+    for(const auto& path:paths) {
+        memcpy(destination,path.c_str(),(path.size()+1)*sizeof(wchar_t));
+        destination+=path.size()+1;
+    }
+    *destination=L'\0';
+    GlobalUnlock(memory);
+    if(!OpenClipboard(g_hwnd)) { GlobalFree(memory); return false; }
+    EmptyClipboard();
+    const bool copied=SetClipboardData(CF_HDROP,memory)!=nullptr;
+    if(copied) memory=nullptr;
+    CloseClipboard();
+    if(memory) GlobalFree(memory);
+    return copied;
+}
+
+struct PersonalZipSource {
+    std::wstring fullPath;
+    std::wstring relativePath;
+};
+
+void PersonalZipCollectDirectory(const std::wstring& directory,const std::wstring& prefix,
+                                 std::vector<PersonalZipSource>* out,size_t* visited) {
+    if(!out||!visited||out->size()>=2000||*visited>=5000) return;
+    WIN32_FIND_DATAW data{};
+    const std::wstring pattern=directory+L"\\*";
+    HANDLE find=FindFirstFileW(pattern.c_str(),&data);
+    if(find==INVALID_HANDLE_VALUE) return;
+    do {
+        if(wcscmp(data.cFileName,L".")==0||wcscmp(data.cFileName,L"..")==0) continue;
+        if(++(*visited)>5000) break;
+        const std::wstring full=directory+L"\\"+data.cFileName;
+        const std::wstring relative=prefix+data.cFileName;
+        if(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
+            if(!(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+                PersonalZipCollectDirectory(full,relative+L"/",out,visited);
+        } else if(!(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if(out->size()<2000) out->push_back({full,relative});
+        }
+    } while(FindNextFileW(find,&data));
+    FindClose(find);
+}
+
+std::string PersonalZipUtf8(const std::wstring& value) {
+    if(value.empty()) return {};
+    const int needed=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),
+        static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
+    if(needed<=0) return {};
+    std::string result(static_cast<size_t>(needed),'\0');
+    if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),
+        static_cast<int>(value.size()),result.data(),needed,nullptr,nullptr)!=needed) return {};
+    return result;
+}
+
+uint32_t PersonalZipCrc32(const BYTE* data,size_t length,uint32_t crc=0xFFFFFFFFu) {
+    for(size_t i=0;i<length;++i) {
+        crc^=data[i];
+        for(int bit=0;bit<8;++bit) crc=(crc>>1)^(0xEDB88320u & (0u-(crc&1u)));
+    }
+    return crc;
+}
+
+bool PersonalZipWrite(HANDLE file,const void* data,size_t bytes) {
+    const BYTE* cursor=static_cast<const BYTE*>(data);
+    while(bytes) {
+        const DWORD chunk=static_cast<DWORD>(std::min<size_t>(bytes,1u<<20));
+        DWORD written=0;
+        if(!WriteFile(file,cursor,chunk,&written,nullptr)||written!=chunk) return false;
+        cursor+=written;
+        bytes-=written;
+    }
+    return true;
+}
+
+#pragma pack(push,1)
+struct PersonalZipLocalHeader {
+    uint32_t signature=0x04034b50;
+    uint16_t versionNeeded=20;
+    uint16_t flags=0x0800;
+    uint16_t method=0;
+    uint16_t modTime=0;
+    uint16_t modDate=0x0021;
+    uint32_t crc=0;
+    uint32_t compressedSize=0;
+    uint32_t uncompressedSize=0;
+    uint16_t nameLength=0;
+    uint16_t extraLength=0;
+};
+struct PersonalZipCentralHeader {
+    uint32_t signature=0x02014b50;
+    uint16_t versionMadeBy=20;
+    uint16_t versionNeeded=20;
+    uint16_t flags=0x0800;
+    uint16_t method=0;
+    uint16_t modTime=0;
+    uint16_t modDate=0x0021;
+    uint32_t crc=0;
+    uint32_t compressedSize=0;
+    uint32_t uncompressedSize=0;
+    uint16_t nameLength=0;
+    uint16_t extraLength=0;
+    uint16_t commentLength=0;
+    uint16_t diskNumber=0;
+    uint16_t internalAttributes=0;
+    uint32_t externalAttributes=0;
+    uint32_t localHeaderOffset=0;
+};
+struct PersonalZipEndRecord {
+    uint32_t signature=0x06054b50;
+    uint16_t diskNumber=0;
+    uint16_t centralDisk=0;
+    uint16_t entriesOnDisk=0;
+    uint16_t totalEntries=0;
+    uint32_t centralSize=0;
+    uint32_t centralOffset=0;
+    uint16_t commentLength=0;
+};
+#pragma pack(pop)
+static_assert(sizeof(PersonalZipLocalHeader)==30,"ZIP local header layout must be 30 bytes");
+static_assert(sizeof(PersonalZipCentralHeader)==46,"ZIP central header layout must be 46 bytes");
+static_assert(sizeof(PersonalZipEndRecord)==22,"ZIP end record layout must be 22 bytes");
+
+struct PersonalZipCentralEntry {
+    PersonalZipCentralHeader header;
+    std::string name;
+};
+
+bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstring* outputPath) {
+    if(paths.empty()||!outputPath) return false;
+    std::vector<PersonalZipSource> sources;
+    size_t visited=0;
+    std::wstring firstValidPath;
+    for(const auto& path:paths) {
+        const DWORD attributes=GetFileAttributesW(path.c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES) continue;
+        if(attributes&FILE_ATTRIBUTE_DIRECTORY) {
+            std::wstring root=path;
+            while(root.size()>3&&(root.back()==L'\\'||root.back()==L'/')) root.pop_back();
+            if(firstValidPath.empty()) firstValidPath=root;
+            PersonalZipCollectDirectory(root,BaseNameFromPath(root)+L"/",&sources,&visited);
+        } else {
+            if(firstValidPath.empty()) firstValidPath=path;
+            if(sources.size()<2000) sources.push_back({path,BaseNameFromPath(path)});
+        }
+    }
+    // Do not silently create a partial archive when the bounded directory walk
+    // reaches its safety limits.
+    if(sources.empty()||sources.size()>=2000||visited>=5000||firstValidPath.empty()) return false;
+
+    std::set<std::string> usedNames;
+    std::vector<PersonalZipCentralEntry> central;
+    central.reserve(sources.size());
+    std::wstring parent=firstValidPath;
+    const size_t slash=parent.find_last_of(L"\\/");
+    parent=slash==std::wstring::npos?L".":parent.substr(0,slash);
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t archiveName[96]{};
+    swprintf_s(archiveName,L"DynamicIsland_%04u%02u%02u_%02u%02u%02u.zip",
+        now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond);
+    std::wstring archivePath=parent+L"\\"+archiveName;
+    for(int suffix=1;GetFileAttributesW(archivePath.c_str())!=INVALID_FILE_ATTRIBUTES&&suffix<1000;++suffix) {
+        wchar_t candidate[120]{};
+        swprintf_s(candidate,L"DynamicIsland_%04u%02u%02u_%02u%02u%02u_%d.zip",
+            now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,suffix);
+        archivePath=parent+L"\\"+candidate;
+    }
+
+    HANDLE archive=CreateFileW(archivePath.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(archive==INVALID_HANDLE_VALUE) return false;
+    bool ok=true;
+    std::vector<BYTE> buffer(64*1024);
+    for(const auto& source:sources) {
+        if(!ok||central.size()>=65535) { ok=false; break; }
+        std::wstring relative=source.relativePath;
+        std::replace(relative.begin(),relative.end(),L'\\',L'/');
+        std::string name=PersonalZipUtf8(relative);
+        if(name.empty()||name.size()>65535) { ok=false; break; }
+        std::string uniqueName=name;
+        for(int suffix=2;usedNames.count(uniqueName)&&suffix<10000;++suffix) {
+            const size_t dot=name.find_last_of('.');
+            uniqueName=(dot==std::string::npos?name:name.substr(0,dot))+
+                "_"+std::to_string(suffix)+(dot==std::string::npos?std::string():name.substr(dot));
+        }
+        if(!usedNames.insert(uniqueName).second) { ok=false; break; }
+
+        HANDLE input=CreateFileW(source.fullPath.c_str(),GENERIC_READ,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+        if(input==INVALID_HANDLE_VALUE) { ok=false; break; }
+        LARGE_INTEGER fileSize{};
+        if(!GetFileSizeEx(input,&fileSize)||fileSize.QuadPart<0||fileSize.QuadPart>0xFFFFFFFFll) {
+            CloseHandle(input); ok=false; break;
+        }
+        uint32_t crc=0xFFFFFFFFu;
+        uint64_t crcBytes=0;
+        for(;;) {
+            DWORD read=0;
+            if(!ReadFile(input,buffer.data(),static_cast<DWORD>(buffer.size()),&read,nullptr)) { ok=false; break; }
+            if(!read) break;
+            crc=PersonalZipCrc32(buffer.data(),read,crc);
+            crcBytes+=read;
+        }
+        crc^=0xFFFFFFFFu;
+        if(!ok||crcBytes!=static_cast<uint64_t>(fileSize.QuadPart)) { CloseHandle(input); ok=false; break; }
+        LARGE_INTEGER zero{};
+        if(!SetFilePointerEx(input,zero,nullptr,FILE_BEGIN)) {
+            CloseHandle(input); ok=false; break;
+        }
+        FILETIME created{},accessed{},written{},localWritten{};
+        WORD dosTime=0,dosDate=0x0021;
+        if(GetFileTime(input,&created,&accessed,&written)&&FileTimeToLocalFileTime(&written,&localWritten))
+            FileTimeToDosDateTime(&localWritten,&dosDate,&dosTime);
+        LARGE_INTEGER offset{};
+        if(!SetFilePointerEx(archive,zero,&offset,FILE_CURRENT)||offset.QuadPart>0xFFFFFFFFll) {
+            CloseHandle(input); ok=false; break;
+        }
+        PersonalZipLocalHeader local{};
+        local.modTime=dosTime; local.modDate=dosDate; local.crc=crc;
+        local.compressedSize=static_cast<uint32_t>(fileSize.QuadPart);
+        local.uncompressedSize=static_cast<uint32_t>(fileSize.QuadPart);
+        local.nameLength=static_cast<uint16_t>(uniqueName.size());
+        if(!PersonalZipWrite(archive,&local,sizeof(local))||
+           !PersonalZipWrite(archive,uniqueName.data(),uniqueName.size())) {
+            CloseHandle(input); ok=false; break;
+        }
+        uint64_t copiedBytes=0;
+        for(;;) {
+            DWORD read=0;
+            if(!ReadFile(input,buffer.data(),static_cast<DWORD>(buffer.size()),&read,nullptr)) { ok=false; break; }
+            if(!read) break;
+            if(!PersonalZipWrite(archive,buffer.data(),read)) { ok=false; break; }
+            copiedBytes+=read;
+        }
+        CloseHandle(input);
+        if(!ok||copiedBytes!=static_cast<uint64_t>(fileSize.QuadPart)) { ok=false; break; }
+        PersonalZipCentralEntry entry{};
+        entry.name=uniqueName;
+        entry.header.modTime=dosTime;
+        entry.header.modDate=dosDate;
+        entry.header.crc=crc;
+        entry.header.compressedSize=static_cast<uint32_t>(fileSize.QuadPart);
+        entry.header.uncompressedSize=static_cast<uint32_t>(fileSize.QuadPart);
+        entry.header.nameLength=static_cast<uint16_t>(uniqueName.size());
+        entry.header.localHeaderOffset=static_cast<uint32_t>(offset.QuadPart);
+        central.push_back(std::move(entry));
+    }
+
+    LARGE_INTEGER zero{}; LARGE_INTEGER centralStart{};
+    if(ok&&!SetFilePointerEx(archive,zero,&centralStart,FILE_CURRENT)) ok=false;
+    for(const auto& entry:central) {
+        if(!ok) break;
+        if(!PersonalZipWrite(archive,&entry.header,sizeof(entry.header))||
+           !PersonalZipWrite(archive,entry.name.data(),entry.name.size())) ok=false;
+    }
+    LARGE_INTEGER endPosition{};
+    if(ok&&!SetFilePointerEx(archive,zero,&endPosition,FILE_CURRENT)) ok=false;
+    if(ok) {
+        const uint64_t centralSize=static_cast<uint64_t>(endPosition.QuadPart-centralStart.QuadPart);
+        if(centralStart.QuadPart>0xFFFFFFFFll||centralSize>0xFFFFFFFFull||central.size()>65535) ok=false;
+        else {
+            PersonalZipEndRecord end{};
+            end.entriesOnDisk=static_cast<uint16_t>(central.size());
+            end.totalEntries=static_cast<uint16_t>(central.size());
+            end.centralOffset=static_cast<uint32_t>(centralStart.QuadPart);
+            end.centralSize=static_cast<uint32_t>(centralSize);
+            ok=PersonalZipWrite(archive,&end,sizeof(end));
+        }
+    }
+    if(ok) ok=FlushFileBuffers(archive)!=FALSE;
+    CloseHandle(archive);
+    if(!ok) {
+        DeleteFileW(archivePath.c_str());
+        return false;
+    }
+    *outputPath=archivePath;
+    return true;
+}
+
+void PersonalQueueZipArchive(std::vector<std::wstring> paths) {
+    const bool started=StartBackground([paths=std::move(paths)]() mutable {
+        std::wstring archivePath;
+        if(PersonalCreateZipArchive(paths,&archivePath)) {
+            PersonalShowToolStatus(PersonalLabel(L"ZIP archive created",L"ZIP-архив создан"),
+                archivePath+L" · store mode, originals unchanged");
+        } else {
+            PersonalShowToolStatus(PersonalLabel(L"ZIP creation failed",L"Не удалось создать ZIP"),
+                PersonalLabel(L"One or more files could not be read or the archive exceeded ZIP32 limits.",L"Не удалось прочитать файлы или превышены ограничения ZIP32."));
+        }
+    });
+    if(!started) PersonalShowToolStatus(PersonalLabel(L"ZIP unavailable",L"ZIP недоступен"),
+        PersonalLabel(L"Background worker could not be started.",L"Не удалось запустить фоновую задачу."));
+}
+
 class TrayDropTarget final : public IDropTarget {
    public:
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -24364,87 +26187,153 @@ class TrayDropTarget final : public IDropTarget {
         return static_cast<ULONG>(r);
     }
 
-    STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
+    STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL point, DWORD* effect) override {
         accept_ = false;
         realFiles_ = false;
-        if (!g_trayInternalDrag.load() && TrayModuleEnabled() && data) {
-            // Explorer files, browser images (virtual files), links and text.
-            accept_ = TrayDataAcceptable(data, &realFiles_);
+        appShelfDrop_ = false;
+        universalDrop_ = false;
+        if (!g_trayInternalDrag.load() && data) {
+            const bool acceptable=TrayDataAcceptable(data,&realFiles_);
+            universalDrop_=acceptable&&realFiles_;
+            accept_=acceptable&&(universalDrop_||TrayModuleEnabled());
         }
-
-        if (accept_) {
-            PersonalSelectPage(4,false);
-            tab_ = FileTrayTabIndex(GetSettingsCopy());
-            g_trayDragOver = true;
-            g_clickExpanded = true;
-            g_layoutDirty = true;
+        if(accept_) {
+            if(universalDrop_) {
+                g_universalDropOver=true;
+                g_universalDropZone=DropZoneAt(point);
+                g_trayDragOver=false;
+                g_appShelfDragOver=false;
+            } else {
+                PersonalSelectPage(4,false);
+                tab_=FileTrayTabIndex(GetSettingsCopy());
+                g_trayDragOver=true;
+            }
+            g_clickExpanded=true;
+            g_layoutDirty=true;
             TriggerNudge();
         }
-        if (effect) {
-            *effect = accept_ ? PickEffect(*effect) : DROPEFFECT_NONE;
+        if(effect) {
+            const bool zoneReady=!universalDrop_||g_universalDropZone.load()>=0;
+            *effect=(accept_&&zoneReady)?PickEffect(*effect):DROPEFFECT_NONE;
         }
         return S_OK;
     }
 
-    STDMETHODIMP DragOver(DWORD, POINTL, DWORD* effect) override {
-        if (accept_ && tab_ >= 0) {
-            if(g_personalSection.load()!=8 || g_personalToolsPage.load()!=4) PersonalSelectPage(4,false);
+    STDMETHODIMP DragOver(DWORD, POINTL point, DWORD* effect) override {
+        if(accept_&&universalDrop_) {
+            const int zone=DropZoneAt(point);
+            const int previous=g_universalDropZone.exchange(zone);
+            if(previous!=zone) { g_layoutDirty=true; TriggerNudge(); }
+        } else if(accept_&&tab_>=0) {
+            if(g_personalSection.load()!=8||g_personalToolsPage.load()!=4) PersonalSelectPage(4,false);
         }
-        if (effect) {
-            *effect = accept_ ? PickEffect(*effect) : DROPEFFECT_NONE;
+        if(effect) {
+            const bool zoneReady=!universalDrop_||g_universalDropZone.load()>=0;
+            *effect=(accept_&&zoneReady)?PickEffect(*effect):DROPEFFECT_NONE;
         }
         return S_OK;
     }
 
     STDMETHODIMP DragLeave() override {
-        accept_ = false;
-        realFiles_ = false;
-        g_trayDragOver = false;
-        g_layoutDirty = true;
+        accept_=false;
+        realFiles_=false;
+        g_trayDragOver=false;
+        g_appShelfDragOver=false;
+        g_universalDropOver=false;
+        g_universalDropZone=-1;
+        appShelfDrop_=false;
+        universalDrop_=false;
+        g_layoutDirty=true;
         return S_OK;
     }
 
-    STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
+    STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL point, DWORD* effect) override {
         std::vector<std::wstring> paths;
         std::wstring text;
-        bool gotFiles = false;
-        bool gotText = false;
-
-        if (accept_ && data) {
-            gotFiles = ExtractDropPaths(data, &paths);               // Explorer
-            if (!gotFiles) {
+        bool gotFiles=false,gotText=false,handled=false;
+        if(accept_&&data) {
+            gotFiles=ExtractDropPaths(data,&paths);
+            if(!gotFiles) {
                 paths.clear();
-                gotFiles = ExtractVirtualFilePaths(data, &paths);    // browser images
+                gotFiles=ExtractVirtualFilePaths(data,&paths);
             }
-            if (!gotFiles) {
-                gotText = ExtractDropText(data, &text);              // links / text
-            }
+            if(!gotFiles) gotText=ExtractDropText(data,&text);
         }
-        accept_ = false;
 
-        if (gotFiles || gotText) {
-            if (gotFiles) {
+        if(gotFiles&&universalDrop_) {
+            const int zone=DropZoneAt(point);
+            g_universalDropZone=zone;
+            if(zone==0&&TrayModuleEnabled()) {
                 AddPathsToFileTray(paths);
-            } else {
-                AddTextToFileTray(text);
-                SaveFileTray();
+                PersonalSelectPage(4);
+                handled=true;
+            } else if(zone==1) {
+                PersonalAppShelfAddPaths(paths);
+                PersonalSelectPage(15);
+                handled=true;
+            } else if(zone==2) {
+                const bool copied=PersonalCopyPathsToClipboard(paths);
+                PersonalShowToolStatus(copied?PersonalLabel(L"Files copied",L"Файлы скопированы")
+                                             :PersonalLabel(L"Clipboard unavailable",L"Буфер обмена недоступен"),
+                    copied?PersonalLabel(L"File paths are now in the Windows clipboard.",L"Пути файлов помещены в буфер обмена Windows.")
+                          :PersonalLabel(L"Windows did not accept the file list.",L"Windows не приняла список файлов."));
+                handled=copied;
+            } else if(zone==3) {
+                PersonalQueueZipArchive(std::move(paths));
+                handled=true;
             }
+        } else if(gotFiles) {
+            AddPathsToFileTray(paths);
             if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
-            g_clickExpanded = true;
-            g_layoutDirty = true;
-            TriggerNudge();
-            if (effect) *effect = PickEffect(*effect);
-        } else if (effect) {
-            *effect = DROPEFFECT_NONE;
+            handled=true;
+        } else if(gotText) {
+            AddTextToFileTray(text);
+            SaveFileTray();
+            if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
+            handled=true;
         }
-        realFiles_ = false;
-        g_trayDragOver = false;
+
+        accept_=false;
+        if(handled) {
+            g_clickExpanded=true;
+            g_layoutDirty=true;
+            TriggerNudge();
+            if(effect) *effect=PickEffect(*effect);
+        } else if(effect) {
+            *effect=DROPEFFECT_NONE;
+        }
+        realFiles_=false;
+        g_trayDragOver=false;
+        g_appShelfDragOver=false;
+        g_universalDropOver=false;
+        g_universalDropZone=-1;
+        appShelfDrop_=false;
+        universalDrop_=false;
         return S_OK;
     }
 
    private:
-    // Real files are never "moved" (the source would delete them); browser
-    // content has nothing to delete, so any effect is fine there.
+    int DropZoneAt(POINTL screenPoint) const {
+        if(!g_hwnd||!IsWindowVisible(g_hwnd)) return -1;
+        POINT point{screenPoint.x,screenPoint.y};
+        if(!ScreenToClient(g_hwnd,&point)) return -1;
+        RECT client{};
+        if(!GetClientRect(g_hwnd,&client)) return -1;
+        const float width=static_cast<float>(client.right-client.left)-36.0f;
+        const float tileWidth=(width-21.0f)*0.25f;
+        if(width<=0.0f||tileWidth<=0.0f) return -1;
+        if(point.y<client.bottom-88||point.y>client.bottom-20) return -1;
+        const float relativeX=static_cast<float>(point.x-client.left)-18.0f;
+        if(relativeX<0.0f||relativeX>=width) return -1;
+        const float slotWidth=tileWidth+7.0f;
+        const int zone=static_cast<int>(relativeX/slotWidth);
+        if(zone<0||zone>=4) return -1;
+        if(relativeX-zone*slotWidth>tileWidth) return -1;
+        if(zone==0&&!TrayModuleEnabled()) return -1;
+        return zone;
+    }
+
+    // Real files are copied, never moved; virtual browser content stays in File Tray.
     DWORD PickEffect(DWORD allowed) const {
         return realFiles_ ? PickTrayDropEffect(allowed) : PickTrayDropEffectAny(allowed);
     }
@@ -24452,6 +26341,8 @@ class TrayDropTarget final : public IDropTarget {
     std::atomic<LONG> refs_{1};
     bool accept_ = false;
     bool realFiles_ = false;
+    bool appShelfDrop_ = false;
+    bool universalDrop_ = false;
     int tab_ = -1;
 };
 
@@ -25554,6 +27445,73 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 return 0;
                             }
                         }
+                        if(page==14 && cp.y>=31 && cp.y<=166) {
+                            const float tileW=(right-left-8)*0.5f;
+                            const int row=ClampInt(static_cast<int>((cp.y-31)/47.0f),0,2);
+                            const int col=cp.x>=left+tileW+8?1:0;
+                            if(row==0 && col==0) {
+                                PersonalStartRegionScreenshot(hwnd);
+                            } else if(row==0 && col==1) {
+                                HMENU menu=CreatePopupMenu();
+                                if(menu) {
+                                    AppendMenuW(menu,MF_STRING,1,PersonalLabel(L"Active monitor",L"Текущий монитор"));
+                                    AppendMenuW(menu,MF_STRING,2,PersonalLabel(L"All monitors",L"Все мониторы"));
+                                    POINT pt{}; GetCursorPos(&pt);
+                                    const UINT choice=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+                                    DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
+                                    if(choice==1) PersonalCaptureScreen(hwnd,false);
+                                    else if(choice==2) PersonalCaptureScreen(hwnd,true);
+                                }
+                            } else if(row==1 && col==0) {
+                                PersonalStartColorPicker(hwnd);
+                            } else if(row==1 && col==1) {
+                                PersonalCleanClipboardText(hwnd);
+                            } else if(row==2 && col==0) {
+                                HMENU menu=CreatePopupMenu();
+                                if(menu) {
+                                    AppendMenuW(menu,MF_STRING,1,PersonalLabel(L"Select an area",L"Выделить область"));
+                                    AppendMenuW(menu,MF_STRING,2,PersonalLabel(L"Recognize all monitors",L"Распознать все мониторы"));
+                                    POINT pt{}; GetCursorPos(&pt);
+                                    const UINT choice=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+                                    DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
+                                    if(choice==1) PersonalStartOcr(hwnd,false);
+                                    else if(choice==2) PersonalStartOcr(hwnd,true);
+                                }
+                            } else if(row==2 && col==1) {
+                                PersonalOpenScreenshotFolder();
+                            }
+                            return 0;
+                        }
+                        if(page==15) {
+                            const float buttonGap=8.0f;
+                            const float buttonWidth=(right-left-buttonGap)*0.5f;
+                            if(cp.y>=30 && cp.y<=63) {
+                                PersonalAppShelfAdd(hwnd,cp.x>=left+buttonWidth+buttonGap);
+                                return 0;
+                            }
+                            const auto shelfItems=settings.appShelfItems;
+                            const int itemCount=static_cast<int>(shelfItems.size());
+                            const int pageCount=std::max(1,(itemCount+kPersonalAppShelfRowsPerPage-1)/kPersonalAppShelfRowsPerPage);
+                            const int shelfPage=ClampInt(g_appShelfPage.load(),0,pageCount-1);
+                            if(cp.y>=kPersonalAppShelfRowTop && cp.y<kPersonalAppShelfRowTop+kPersonalAppShelfRowsPerPage*kPersonalAppShelfRowHeight) {
+                                const int row=ClampInt(static_cast<int>((cp.y-kPersonalAppShelfRowTop)/kPersonalAppShelfRowHeight),0,kPersonalAppShelfRowsPerPage-1);
+                                const size_t index=static_cast<size_t>(shelfPage*kPersonalAppShelfRowsPerPage+row);
+                                if(index<shelfItems.size()) {
+                                    if(cp.x>=right-82 && cp.x<right-56) PersonalAppShelfMove(index,-1);
+                                    else if(cp.x>=right-56 && cp.x<right-31) PersonalAppShelfMove(index,1);
+                                    else if(cp.x>=right-31) PersonalAppShelfRemove(index);
+                                    else PersonalAppShelfLaunch(shelfItems[index]);
+                                }
+                                return 0;
+                            }
+                            if(cp.y>=184 && cp.y<=207 && pageCount>1) {
+                                if(cp.x>=right-58 && cp.x<right-31) g_appShelfPage.store(std::max(0,shelfPage-1));
+                                else if(cp.x>=right-31) g_appShelfPage.store(std::min(pageCount-1,shelfPage+1));
+                                g_layoutDirty=true;
+                                return 0;
+                            }
+                            return 0;
+                        }
                         if(page==13 && cp.y>=29 && cp.y<=173) {
                             const float tileW=(right-left-8)*0.5f;
                             const int row=ClampInt(static_cast<int>((cp.y-29)/36.0f),0,3);
@@ -26038,9 +27996,11 @@ DWORD WINAPI RenderThreadProc(void*) {
     SpringValue heightSpring;
     SpringValue nudgeSpring;
     SpringValue volumeBarSpring;
+    SpringValue cursorFollowSpring;
     widthSpring.Reset((GetSettingsCopy().autoHideIdleSeconds == -1 ? 0.0f : 120.0f) * GetSettingsCopy().sizeScale);
     heightSpring.Reset((GetSettingsCopy().autoHideIdleSeconds == -1 ? 0.0f : 36.0f) * GetSettingsCopy().sizeScale);
     nudgeSpring.Reset(0.0f);
+    cursorFollowSpring.Reset(0.0f);
 
     IslandKind previousPrimary = IslandKind::Idle;
     auto previousFrame = std::chrono::steady_clock::now();
@@ -26283,6 +28243,20 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         POINT cursor = {};
         const bool cursorValid = GetCursorPos(&cursor) != FALSE;
+        HMONITOR cursorFollowMonitor = nullptr;
+        RECT cursorFollowWork{};
+        bool cursorFollowInTopBand = false;
+        if (frameSettings.cursorFollow && frameSettings.position == Position::TopCenter &&
+            cursorValid && !g_islandDragging) {
+            cursorFollowWork = GetAnchorWorkRect(&cursorFollowMonitor);
+            const int workHeight = cursorFollowWork.bottom - cursorFollowWork.top;
+            const float dpiScale = GetMonitorDpiScale(cursorFollowMonitor);
+            const int hotZoneHeight = std::max(96, static_cast<int>(std::lround(160.0f * dpiScale)));
+            cursorFollowInTopBand =
+                cursor.x >= cursorFollowWork.left && cursor.x < cursorFollowWork.right &&
+                cursor.y >= cursorFollowWork.top &&
+                cursor.y < cursorFollowWork.top + std::min(workHeight, hotZoneHeight);
+        }
 
         // Pill rectangle in screen space, from the same layout Render() uses. The window
         // is a big fixed stage now, so its own rect says nothing about where the pill is.
@@ -26329,6 +28303,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             if (hover || (GetAsyncKeyState(VK_LBUTTON)&0x8000)) hover=true;
             else g_trayDragOver=false;
         }
+        if (g_universalDropOver.load(std::memory_order_relaxed)) hover=true;
         if (!hover && !g_islandDragging && GetCapture()==hwnd &&
             !(GetAsyncKeyState(VK_LBUTTON)&0x8000)) ReleaseCapture();
         static bool previousEscapeDown = false;
@@ -26642,6 +28617,23 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         nudgeSpring.Step(dt * speed, 280.0f * styleStiffnessMult, 24.0f * styleDampingMult);
 
+        if (cursorFollowInTopBand) {
+            const int workWidth = cursorFollowWork.right - cursorFollowWork.left;
+            const float anchorCenter =
+                (cursorFollowWork.left + cursorFollowWork.right) * 0.5f +
+                static_cast<float>(frameSettings.offsetX + g_dragX.load());
+            const float maxShift = std::max(0.0f, (workWidth - widthSpring.value) * 0.5f - 16.0f);
+            cursorFollowSpring.target = Clamp(static_cast<float>(cursor.x) - anchorCenter,
+                                              -maxShift, maxShift);
+        } else {
+            cursorFollowSpring.target = 0.0f;
+        }
+        cursorFollowSpring.Step(dt * speed, 220.0f * styleStiffnessMult, 30.0f * styleDampingMult);
+        g_cursorFollowOffset = frameSettings.cursorFollow &&
+                               frameSettings.position == Position::TopCenter
+                                   ? cursorFollowSpring.value
+                                   : 0.0f;
+
         // Tracks the live level while the flyout is closed, so opening it doesn't sweep from a stale value.
         if (snapshot.volume.active) {
             volumeBarSpring.target = static_cast<float>(snapshot.volume.percent);
@@ -26686,7 +28678,9 @@ DWORD WINAPI RenderThreadProc(void*) {
         if (std::abs(widthSpring.velocity) > 0.01f || std::abs(widthSpring.target - widthSpring.value) > 0.01f ||
             std::abs(heightSpring.velocity) > 0.01f || std::abs(heightSpring.target - heightSpring.value) > 0.01f ||
             std::abs(nudgeSpring.velocity) > 0.01f || std::abs(nudgeSpring.target - nudgeSpring.value) > 0.01f ||
-            std::abs(volumeBarSpring.velocity) > 0.01f || std::abs(volumeBarSpring.target - volumeBarSpring.value) > 0.01f) {
+            std::abs(volumeBarSpring.velocity) > 0.01f || std::abs(volumeBarSpring.target - volumeBarSpring.value) > 0.01f ||
+            std::abs(cursorFollowSpring.velocity) > 0.01f ||
+            std::abs(cursorFollowSpring.target - cursorFollowSpring.value) > 0.01f) {
             needsRender = true;
         }
 
@@ -26736,6 +28730,9 @@ DWORD WINAPI RenderThreadProc(void*) {
         if (g_layoutDirty.load()) {
             needsRender = true;
         }
+        // Keep the spring responsive while the pointer is in the top interaction band.
+        // Once it leaves, the spring itself requests only the frames needed to settle.
+        if (cursorFollowInTopBand) needsRender = true;
 
         // Hover or pinned state changes visual elements slightly
         static bool prevHover = false;
