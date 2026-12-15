@@ -24594,6 +24594,8 @@ void PersonalCleanClipboardText(HWND owner) {
 }
 
 
+bool PersonalStartScreenOverlay(HWND owner, bool colorMode, bool ocrMode);
+
 bool PersonalCropPixels(const std::vector<BYTE>& source, int sourceWidth, int sourceHeight,
                         RECT crop, std::vector<BYTE>* output, int* outputWidth, int* outputHeight) {
     if (!output || !outputWidth || !outputHeight || sourceWidth <= 0 || sourceHeight <= 0) return false;
