@@ -17,10 +17,11 @@ Base: GitHub `main` at 2.1.0-beta.6, commit `553eba4c748c23963d2c5fa02bcc27f2448
 | Area | Status | Notes |
 |---|---|---|
 | Existing beta.6 base | Preserved | Branch starts from current `main`; no force push or main-branch rewrite. |
-| App Shelf | Implemented, initial version | Separate persistent page; local files/folders; Windows Shell picker; launch/remove/reorder; 12-item cap; settings persistence; Explorer file-drop pinning. |
-| Cursor Follow | Implemented, initial version | Top Center only; optional setting off by default; spring displacement; DPI-aware top interaction band; work-area clamping; independent of Follow Mouse monitor selection. |
+| App Shelf | Initial implementation | Separate persistent page; local files/folders; Windows Shell picker; launch/remove/reorder; 12-item cap; settings persistence; Explorer file-drop pinning. |
+| Cursor Follow | Initial implementation | Top Center only; optional setting off by default; spring displacement; DPI-aware top interaction band; work-area clamping; independent of Follow Mouse monitor selection. |
+| Screen Toolkit | Initial implementation | Region screenshot overlay; active-monitor/all-monitor capture; PNG via WIC; CF_DIB clipboard; local OCR using Windows OCR when SDK headers and language packs are available; Color Picker with magnifier and HEX/RGB/HSL result; Clean Text; screenshot folder. PNG encoding and OCR run in background workers. |
+| Quick Lookup | Extended locally | Safe arithmetic parser and common length, mass, temperature, volume and speed conversions; immediate result preview; no network request for local calculations. Existing dictionary/Wikipedia lookup remains. |
 | File Tray | Preserved | Existing implementation remains separate; direct App Shelf file-drop routing only activates while App Shelf is selected. |
-| Quick Lookup | Preserved | No launcher extension yet. |
 | Quick Settings | Preserved | Existing beta.6 code is not modified; VPN-related behavior is frozen. |
 | Media, Lyrics, Shazam, Weather, Calendar, monitoring, privacy indicators, Game Overlay | Preserved | No functional deletions intended; not yet regression-tested on Windows. |
 
@@ -32,37 +33,43 @@ Base: GitHub `main` at 2.1.0-beta.6, commit `553eba4c748c23963d2c5fa02bcc27f2448
 | Unified Black Notch / geometry redesign | Not started. |
 | Cursor Follow | Implemented, needs Windows runtime validation. |
 | Morphing and animation refinements | Not started beyond Cursor Follow spring. |
-| New main dashboard / Media + Screen Toolkit layout | Not started. |
+| New main dashboard / Media + Screen Toolkit 2×4 layout | Partial; current Screen Toolkit page has six real actions, not the requested eight. |
 | Quick Settings hardware and power controls | Existing beta.6 baseline only; no changes in this branch. |
-| Screen Toolkit: region/fullscreen screenshots | Not started. |
-| Screen Toolkit: OCR / QR / Color Picker / Clean Text / recording | Not started. |
-| Universal Launcher: app/file search, calculator, unit converter, safe commands | Not started; existing Quick Lookup preserved. |
+| Region/fullscreen screenshots | Implemented initial version; runtime validation pending. |
+| OCR | Implemented using Windows OCR APIs; requires SDK support and an installed OCR language pack; runtime validation pending. |
+| QR Scanner | Not implemented; requires a reviewed, compatible, permissively licensed decoder. |
+| Color Picker | Implemented initial version; HEX/RGB/HSL result; runtime validation pending. |
+| Clean Text | Implemented initial version; explicit clipboard action; runtime validation pending. |
+| Screen Recording | Not implemented; requires Windows Graphics Capture / Media Foundation implementation and validation. |
+| Universal Launcher: calculator/unit conversion | Implemented locally in existing Quick Lookup. |
+| Universal Launcher: app/file search and safe system commands | Not implemented; existing Quick Lookup preserved. |
 | App Shelf | Initial implementation complete; additional polish and runtime tests pending. |
 | File Tray zones / ZIP / clipboard workflow | Not started; existing File Tray preserved. |
-| Windows notifications / multiple Live Activities | Not started. |
+| Windows notifications / multiple Live Activities | Not started; screenshot status currently uses the existing notification snapshot. |
 | Custom in-island Settings UI / live preview / import-export | Not started; Windhawk settings preserved. |
 | Game HUD refinements | Not started; existing overlay preserved. |
-| Privacy and local processing | Existing mechanisms preserved; new App Shelf stores only local paths in Windhawk settings. |
+| Privacy and local processing | Existing mechanisms preserved; new Screen Toolkit and App Shelf processing is local. |
 | Windows 10/11, DPI, multi-monitor, sleep/resume, performance regression tests | Not run; requires Windows test host. |
 | Windows compilation | Not run in this environment; do not treat as passed. |
 
 ## Validation performed so far
 
-- GitHub compare confirms the branch is ahead of `main` by three source commits and has not diverged behind it.
-- Only `dynamic-island-personal.wh.cpp`, `README.md`, and `CHANGELOG.md` are changed on the branch at this point.
+- GitHub compare confirms the branch is ahead of `main` and has not diverged behind it.
+- Only the main source, README, CHANGELOG and this status document are changed.
+- A lexical structural scan of the current source reports balanced braces, parentheses and brackets.
 - No VPN-specific source sections were edited.
 - No new third-party dependencies were added.
 - Windows compilation and runtime validation remain outstanding.
 
 ## Next implementation order
 
-1. Screen Toolkit: region/fullscreen screenshot capture and screenshot result workflow.
-2. Color Picker and Clean Text.
-3. Local OCR using Windows OCR APIs; add QR decoding only with a reviewed, compatible, permissively licensed implementation.
-4. Universal Launcher extensions while retaining Quick Lookup.
-5. File Tray drop zones and safe ZIP creation.
-6. Windows Graphics Capture / Media Foundation screen recording.
-7. Main dashboard, settings UI, notification/Live Activity integration and remaining visual work.
+1. QR decoding with a reviewed, compatible, permissively licensed library.
+2. Screen Recording with Windows Graphics Capture / Media Foundation.
+3. Screenshot Live Pill with preview and real Open/Open Folder/Copy actions.
+4. App Shelf icon extraction, visual polish and persistent drag/drop refinement.
+5. Universal Launcher app/file search and safe command catalogue.
+6. File Tray drop zones and safe ZIP creation.
+7. Main dashboard, custom settings UI, notifications/Live Activities and remaining visual work.
 8. Static review, Windows build, runtime matrix, regression comparison and release packaging.
 
 Never mark an area complete merely because a tile, label, or setting exists. Completion requires an implemented action and an appropriate test.
