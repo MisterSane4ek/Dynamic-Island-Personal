@@ -6,7 +6,7 @@
 // @author          Himanshu
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
-// @compilerOptions -lole32 -loleaut32 -lshcore -ld2d1 -ldwrite -ldwmapi -lgdi32 -luser32 -lshell32 -lruntimeobject -lwindowscodecs -lsetupapi -lwinhttp -lpdh -lwinmm -liphlpapi -lcrypt32
+// @compilerOptions -lole32 -loleaut32 -lshcore -ld2d1 -ldwrite -ldwmapi -lgdi32 -luser32 -lshell32 -lruntimeobject -lwindowscodecs -lsetupapi -lwinhttp -lpdh -lwinmm -liphlpapi -lcrypt32 -lmsimg32
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -691,6 +691,7 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wincodec.h>
+#include <wingdi.h>
 #include <shcore.h>
 #include <windowsx.h>
 #include <audioclient.h>
@@ -2197,13 +2198,14 @@ int PersonalGroup(int page) {
         case 5: case 12: return 12;
         case 11: return 11;
         case 13: return 13;
+        case 14: return 14;
         case 15: return 15;
         case 4: case 8: return 8;
         default: return 3;
     }
 }
 struct PersonalTabList {
-    std::array<int,8> values{};
+    std::array<int,9> values{};
     size_t count=0;
     void push_back(int v) { if(count<values.size()) values[count++]=v; }
     size_t size() const { return count; }
@@ -2222,6 +2224,7 @@ PersonalTabList PersonalActiveTabs(const Settings& settings, bool mediaContext) 
     }
     tabs.push_back(11);
     tabs.push_back(settings.fileTrayModule && g_personalToolsPage.load()==4?4:8);
+    tabs.push_back(14);  // Screen Toolkit
     tabs.push_back(15);  // Persistent App Shelf
     return tabs;
 }
@@ -13285,8 +13288,8 @@ static void PersonalDismissSurface(HWND hwnd, bool gameStrip) {
     g_layoutDirty = true;
 }
 void AppendPersonalPages(HMENU menu,bool mediaActive,const Settings& settings) {
-    const int pages[]={3,0,7,2,6,10,12,5,11,8,4,13,15};
-    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы"),PersonalLabel(L"Quick Settings",L"Быстрые настройки"),PersonalLabel(L"App Shelf",L"Полка приложений")};
+    const int pages[]={3,0,7,2,6,10,12,5,11,8,4,13,14,15};
+    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы"),PersonalLabel(L"Quick Settings",L"Быстрые настройки"),PersonalLabel(L"Screen Toolkit",L"Инструменты экрана"),PersonalLabel(L"App Shelf",L"Полка приложений")};
     for(size_t i=0;i<ARRAYSIZE(pages);++i) {
         const int page=pages[i],group=PersonalGroup(page);
         if((group==7&&!settings.weather)||(group==2&&!settings.hardwareMonitorModule)||
@@ -17516,6 +17519,21 @@ class Renderer {
             button(left,top+114,w,PersonalLabel(L"Overlay",L"Оверлей"),overlay);
             button(left+w+8,top+114,w,PersonalLabel(L"Hide fullscreen",L"Скрыть в игре"),settings.autoHideFullscreen);
             line(PersonalLabel(L"Click the overlay to exit",L"Нажми на оверлей для выхода"),left,top+151,right-left);
+        } else if(page==14) {
+            line(PersonalLabel(L"Screen Toolkit",L"Инструменты экрана"),left,top+5,right-left,true);
+            const float tileW=(right-left-8)*0.5f;
+            auto toolTile=[&](int row,int col,const wchar_t* title,const wchar_t* detail) {
+                const float x=left+col*(tileW+8);
+                const float y=top+31+row*47;
+                DrawCard(D2D1::RectF(x,y,x+tileW,y+41),9.0f);
+                line(title,x+9,y+5,tileW-18,true);
+                line(detail,x+9,y+22,tileW-18);
+            };
+            toolTile(0,0,PersonalLabel(L"Region screenshot",L"Область"),PersonalLabel(L"Select and save PNG",L"Выделить и сохранить PNG"));
+            toolTile(0,1,PersonalLabel(L"Full screenshot",L"Весь экран"),PersonalLabel(L"Active / all monitors",L"Монитор / все мониторы"));
+            toolTile(1,0,PersonalLabel(L"Color Picker",L"Пипетка"),PersonalLabel(L"HEX · RGB · HSL",L"HEX · RGB · HSL"));
+            toolTile(1,1,PersonalLabel(L"Clean Text",L"Очистка текста"),PersonalLabel(L"Normalize clipboard text",L"Очистить текст буфера"));
+            line(PersonalLabel(L"Local processing · no upload",L"Локальная обработка · без отправки"),left+8,top+133,right-left-16);
         } else if(page==15) {
             line(PersonalLabel(L"App Shelf",L"Полка приложений"),left,top+5,right-left,true);
             const float buttonGap = 8.0f;
@@ -24277,6 +24295,593 @@ void CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
     CloseClipboard();
 }
 
+
+// ── Local Screen Toolkit: capture, Color Picker and Clean Text ────────────────
+struct ScreenCaptureOverlayState {
+    HWND window = nullptr;
+    std::vector<BYTE> pixels;  // top-down BGRA, captured before the overlay appears
+    BITMAPINFO bmi{};
+    int width = 0;
+    int height = 0;
+    int screenLeft = 0;
+    int screenTop = 0;
+    POINT start{};
+    POINT cursor{};
+    RECT selection{};
+    bool selecting = false;
+    bool colorMode = false;
+    bool restoreIsland = false;
+};
+static ScreenCaptureOverlayState* g_screenCaptureOverlay = nullptr;
+static constexpr wchar_t kScreenCaptureOverlayClass[] = L"DynamicIslandPersonal.ScreenToolkitOverlay";
+
+void PersonalShowToolStatus(const std::wstring& title, const std::wstring& body) {
+    {
+        std::lock_guard lock(g_stateMutex);
+        g_state.notification.active = true;
+        g_state.notification.app = L"Dynamic Island";
+        g_state.notification.title = title;
+        g_state.notification.body = body;
+        g_state.notification.expiresAt = NowSeconds() + 6.0;
+    }
+    TriggerNudge();
+    g_layoutDirty = true;
+}
+
+bool PersonalCaptureRect(const RECT& rect, std::vector<BYTE>* pixels, int* width, int* height) {
+    if (!pixels || !width || !height) return false;
+    const int w = rect.right - rect.left;
+    const int h = rect.bottom - rect.top;
+    if (w <= 0 || h <= 0 || static_cast<uint64_t>(w) * h > 100000000ull) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC memory = CreateCompatibleDC(screen);
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!memory || !bitmap || !bits) {
+        if (bitmap) DeleteObject(bitmap);
+        if (memory) DeleteDC(memory);
+        ReleaseDC(nullptr, screen);
+        return false;
+    }
+    HGDIOBJ previous = SelectObject(memory, bitmap);
+    const BOOL copied = BitBlt(memory, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY | CAPTUREBLT);
+    if (copied) {
+        const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        pixels->assign(static_cast<const BYTE*>(bits), static_cast<const BYTE*>(bits) + bytes);
+    }
+    if (previous) SelectObject(memory, previous);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    if (!copied) return false;
+    *width = w;
+    *height = h;
+    return true;
+}
+
+bool PersonalSavePng(const std::wstring& path, int width, int height,
+                     const std::vector<BYTE>& pixels) {
+    if (width <= 0 || height <= 0 ||
+        pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4) return false;
+
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninitialize = SUCCEEDED(init);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
+
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    ComPtr<IWICStream> stream;
+    if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+    if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> options;
+    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, &options);
+    if (SUCCEEDED(hr)) hr = frame->Initialize(options.Get());
+    if (SUCCEEDED(hr)) hr = frame->SetSize(static_cast<UINT>(width), static_cast<UINT>(height));
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+    if (SUCCEEDED(hr) && format != GUID_WICPixelFormat32bppBGRA) hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    if (SUCCEEDED(hr)) hr = frame->WritePixels(static_cast<UINT>(height),
+        static_cast<UINT>(width * 4), static_cast<UINT>(pixels.size()),
+        const_cast<BYTE*>(pixels.data()));
+    if (SUCCEEDED(hr)) hr = frame->Commit();
+    if (SUCCEEDED(hr)) hr = encoder->Commit();
+    if (uninitialize) CoUninitialize();
+    return SUCCEEDED(hr);
+}
+
+bool PersonalCopyDibToClipboard(HWND owner, int width, int height,
+                                const std::vector<BYTE>& pixels) {
+    if (width <= 0 || height <= 0 ||
+        pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4 ||
+        !OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    const size_t imageBytes = pixels.size();
+    const size_t totalBytes = sizeof(BITMAPINFOHEADER) + imageBytes;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
+    bool ok = false;
+    if (memory) {
+        auto* destination = static_cast<BYTE*>(GlobalLock(memory));
+        if (destination) {
+            BITMAPINFOHEADER header{};
+            header.biSize = sizeof(BITMAPINFOHEADER);
+            header.biWidth = width;
+            header.biHeight = height;  // CF_DIB is bottom-up; convert rows below.
+            header.biPlanes = 1;
+            header.biBitCount = 32;
+            header.biCompression = BI_RGB;
+            header.biSizeImage = static_cast<DWORD>(imageBytes);
+            memcpy(destination, &header, sizeof(header));
+            BYTE* output = destination + sizeof(header);
+            const size_t stride = static_cast<size_t>(width) * 4;
+            for (int y = 0; y < height; ++y) {
+                memcpy(output + static_cast<size_t>(height - 1 - y) * stride,
+                       pixels.data() + static_cast<size_t>(y) * stride, stride);
+            }
+            GlobalUnlock(memory);
+            if (SetClipboardData(CF_DIB, memory)) {
+                ok = true;
+                memory = nullptr;
+            }
+        }
+        if (memory) GlobalFree(memory);
+    }
+    CloseClipboard();
+    return ok;
+}
+
+std::wstring PersonalScreenshotFolder() {
+    PWSTR known = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Pictures, KF_FLAG_CREATE, nullptr, &known)) || !known) return {};
+    std::wstring folder = std::wstring(known) + L"\\Screenshots\\Dynamic Island";
+    CoTaskMemFree(known);
+    if (SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr) != ERROR_SUCCESS &&
+        GetFileAttributesW(folder.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
+    return folder;
+}
+
+bool PersonalSaveScreenshotPixels(HWND owner, const std::vector<BYTE>& source,
+                                  int sourceWidth, int sourceHeight, RECT crop) {
+    crop.left = std::max<LONG>(0, std::min<LONG>(crop.left, sourceWidth));
+    crop.right = std::max<LONG>(0, std::min<LONG>(crop.right, sourceWidth));
+    crop.top = std::max<LONG>(0, std::min<LONG>(crop.top, sourceHeight));
+    crop.bottom = std::max<LONG>(0, std::min<LONG>(crop.bottom, sourceHeight));
+    if (crop.right <= crop.left || crop.bottom <= crop.top) return false;
+    const int width = crop.right - crop.left;
+    const int height = crop.bottom - crop.top;
+    const size_t sourceStride = static_cast<size_t>(sourceWidth) * 4;
+    const size_t targetStride = static_cast<size_t>(width) * 4;
+    if (source.size() != sourceStride * static_cast<size_t>(sourceHeight)) return false;
+
+    std::vector<BYTE> cropped(targetStride * static_cast<size_t>(height));
+    for (int y = 0; y < height; ++y) {
+        memcpy(cropped.data() + static_cast<size_t>(y) * targetStride,
+               source.data() + static_cast<size_t>(crop.top + y) * sourceStride +
+                   static_cast<size_t>(crop.left) * 4,
+               targetStride);
+    }
+
+    const std::wstring folder = PersonalScreenshotFolder();
+    if (folder.empty()) return false;
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    wchar_t fileName[96]{};
+    swprintf_s(fileName, L"Screenshot_%04u%02u%02u_%02u%02u%02u.png",
+               time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond);
+    std::wstring path = folder + L"\\" + fileName;
+    for (int suffix = 1; GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES && suffix < 1000; ++suffix) {
+        wchar_t candidate[120]{};
+        swprintf_s(candidate, L"Screenshot_%04u%02u%02u_%02u%02u%02u_%d.png",
+                   time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond, suffix);
+        path = folder + L"\\" + candidate;
+    }
+
+    if (!PersonalSavePng(path, width, height, cropped)) return false;
+    const bool copied = PersonalCopyDibToClipboard(owner, width, height, cropped);
+    PersonalShowToolStatus(PersonalLabel(L"Screenshot ready", L"Скриншот готов"),
+        BaseNameFromPath(path) + (copied ? L" · copied to clipboard" : L" · saved; clipboard unavailable"));
+    return true;
+}
+
+void PersonalCaptureScreen(HWND owner, bool allMonitors) {
+    RECT rect{};
+    if (allMonitors) {
+        rect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        rect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        rect.right = rect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        rect.bottom = rect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    } else {
+        HMONITOR monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(monitor, &info)) {
+            MessageBeep(MB_ICONWARNING);
+            return;
+        }
+        rect = info.rcMonitor;
+    }
+
+    const bool restoreIsland = g_hwnd && IsWindowVisible(g_hwnd) &&
+        !g_manuallyHidden.load() && !g_autoHiddenParked.load();
+    if (restoreIsland) {
+        ShowWindow(g_hwnd, SW_HIDE);
+        DwmFlush();
+    }
+    std::vector<BYTE> pixels;
+    int width = 0, height = 0;
+    const bool captured = PersonalCaptureRect(rect, &pixels, &width, &height);
+    const bool saved = captured && PersonalSaveScreenshotPixels(owner, pixels, width, height,
+        RECT{0, 0, width, height});
+    if (restoreIsland && IsWindow(g_hwnd)) {
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+        g_layoutDirty = true;
+    }
+    if (!saved) {
+        MessageBeep(MB_ICONWARNING);
+        PersonalShowToolStatus(PersonalLabel(L"Screenshot failed", L"Не удалось сделать скриншот"),
+                               PersonalLabel(L"Windows could not capture or save this display.", L"Windows не смогла захватить или сохранить экран."));
+    }
+}
+
+void PersonalCleanClipboardText(HWND owner) {
+    std::wstring raw = ReadClipboardText(owner);
+    if (raw.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    std::wstring clean;
+    clean.reserve(raw.size());
+    bool previousSpace = false;
+    int consecutiveNewlines = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        wchar_t ch = raw[i];
+        if (ch == L'\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == L'\n') ++i;
+            ch = L'\n';
+        }
+        if (ch == L'\t') ch = L' ';
+        if (ch == L'\n') {
+            while (!clean.empty() && clean.back() == L' ') clean.pop_back();
+            if (++consecutiveNewlines <= 2) clean.push_back(L'\n');
+            previousSpace = false;
+            continue;
+        }
+        consecutiveNewlines = 0;
+        if (ch < 0x20 && ch != L' ') continue;
+        if (ch == L' ') {
+            if (previousSpace || clean.empty() || clean.back() == L'\n') continue;
+            previousSpace = true;
+        } else {
+            previousSpace = false;
+        }
+        clean.push_back(ch);
+    }
+    while (!clean.empty() && (clean.back() == L' ' || clean.back() == L'\n')) clean.pop_back();
+    if (clean.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    CopyTextToClipboard(owner, clean);
+    PersonalShowToolStatus(PersonalLabel(L"Text cleaned", L"Текст очищен"),
+                           std::to_wstring(clean.size()) + L" characters · copied to clipboard");
+}
+
+void PersonalColorPickerFinish(HWND owner, ScreenCaptureOverlayState* state) {
+    if (!state || state->width <= 0 || state->height <= 0) return;
+    const int x = std::max(0, std::min(state->cursor.x, state->width - 1));
+    const int y = std::max(0, std::min(state->cursor.y, state->height - 1));
+    const size_t offset = (static_cast<size_t>(y) * state->width + x) * 4;
+    const int red = state->pixels[offset + 2];
+    const int green = state->pixels[offset + 1];
+    const int blue = state->pixels[offset + 0];
+
+    const double r = red / 255.0, g = green / 255.0, b = blue / 255.0;
+    const double maximum = std::max(r, std::max(g, b));
+    const double minimum = std::min(r, std::min(g, b));
+    const double delta = maximum - minimum;
+    const double lightness = (maximum + minimum) * 0.5;
+    double hue = 0.0, saturation = 0.0;
+    if (delta > 0.000001) {
+        saturation = delta / (1.0 - std::fabs(2.0 * lightness - 1.0));
+        if (maximum == r) hue = 60.0 * std::fmod((g - b) / delta, 6.0);
+        else if (maximum == g) hue = 60.0 * ((b - r) / delta + 2.0);
+        else hue = 60.0 * ((r - g) / delta + 4.0);
+        if (hue < 0.0) hue += 360.0;
+    }
+    wchar_t hex[16]{}, rgb[64]{}, hsl[64]{};
+    swprintf_s(hex, L"#%02X%02X%02X", red, green, blue);
+    swprintf_s(rgb, L"RGB(%d, %d, %d)", red, green, blue);
+    swprintf_s(hsl, L"HSL(%.0f, %.0f%%, %.0f%%)", hue, saturation * 100.0, lightness * 100.0);
+    CopyTextToClipboard(owner, hex);
+    PersonalShowToolStatus(PersonalLabel(L"Color copied", L"Цвет скопирован"),
+                           std::wstring(hex) + L" · " + rgb + L" · " + hsl);
+}
+
+void PersonalScreenOverlayRestoreIsland(ScreenCaptureOverlayState* state) {
+    if (state && state->restoreIsland && g_hwnd && IsWindow(g_hwnd) &&
+        !g_manuallyHidden.load() && !g_autoHiddenParked.load()) {
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+        g_layoutDirty = true;
+    }
+}
+
+LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<ScreenCaptureOverlayState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+        state = static_cast<ScreenCaptureOverlayState*>(create->lpCreateParams);
+        state->window = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    }
+    if (!state) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return TRUE;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(hwnd, &paint);
+            StretchDIBits(dc, 0, 0, state->width, state->height,
+                          0, 0, state->width, state->height,
+                          state->pixels.data(), &state->bmi, DIB_RGB_COLORS, SRCCOPY);
+
+            HDC blackDc = CreateCompatibleDC(dc);
+            HBITMAP blackBitmap = blackDc ? CreateCompatibleBitmap(dc, state->width, state->height) : nullptr;
+            HGDIOBJ oldBlack = (blackDc && blackBitmap) ? SelectObject(blackDc, blackBitmap) : nullptr;
+            if (blackDc && blackBitmap) {
+                PatBlt(blackDc, 0, 0, state->width, state->height, BLACKNESS);
+                BLENDFUNCTION blend{AC_SRC_OVER, 0, static_cast<BYTE>(state->colorMode ? 72 : 128), 0};
+                AlphaBlend(dc, 0, 0, state->width, state->height,
+                           blackDc, 0, 0, state->width, state->height, blend);
+            }
+            if (oldBlack) SelectObject(blackDc, oldBlack);
+            if (blackBitmap) DeleteObject(blackBitmap);
+            if (blackDc) DeleteDC(blackDc);
+
+            if (!state->colorMode && state->selecting) {
+                RECT selection = state->selection;
+                if (selection.right > selection.left && selection.bottom > selection.top) {
+                    StretchDIBits(dc, selection.left, selection.top,
+                        selection.right-selection.left, selection.bottom-selection.top,
+                        selection.left, selection.top,
+                        selection.right-selection.left, selection.bottom-selection.top,
+                        state->pixels.data(), &state->bmi, DIB_RGB_COLORS, SRCCOPY);
+                    HPEN pen = CreatePen(PS_SOLID, 2, RGB(255,255,255));
+                    HGDIOBJ oldPen = SelectObject(dc, pen);
+                    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                    Rectangle(dc, selection.left, selection.top, selection.right, selection.bottom);
+                    SelectObject(dc, oldBrush);
+                    SelectObject(dc, oldPen);
+                    DeleteObject(pen);
+                    wchar_t sizeText[64]{};
+                    swprintf_s(sizeText, L"%d × %d", selection.right-selection.left, selection.bottom-selection.top);
+                    RECT label{selection.left+8, selection.top+8, selection.left+180, selection.top+34};
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, RGB(255,255,255));
+                    DrawTextW(dc, sizeText, -1, &label, DT_LEFT|DT_TOP|DT_NOPREFIX);
+                }
+            }
+
+            if (state->colorMode) {
+                const int cell = 9, grid = 9, loupe = cell * grid;
+                const int x0 = std::max(8, std::min(state->cursor.x + 22, state->width - loupe - 8));
+                const int y0 = std::max(8, std::min(state->cursor.y + 22, state->height - loupe - 42));
+                for (int gy = 0; gy < grid; ++gy) {
+                    for (int gx = 0; gx < grid; ++gx) {
+                        const int sx = std::max(0, std::min(state->cursor.x + gx - grid/2, state->width-1));
+                        const int sy = std::max(0, std::min(state->cursor.y + gy - grid/2, state->height-1));
+                        const size_t pos = (static_cast<size_t>(sy)*state->width+sx)*4;
+                        const COLORREF color = RGB(state->pixels[pos+2],state->pixels[pos+1],state->pixels[pos]);
+                        SetDCBrushColor(dc, color);
+                        RECT cellRect{x0+gx*cell,y0+gy*cell,x0+(gx+1)*cell,y0+(gy+1)*cell};
+                        FillRect(dc, &cellRect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                    }
+                }
+                HPEN pen = CreatePen(PS_SOLID, 2, RGB(255,255,255));
+                HGDIOBJ oldPen = SelectObject(dc, pen);
+                HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                Rectangle(dc, x0, y0, x0+loupe, y0+loupe);
+                SelectObject(dc, oldBrush);
+                SelectObject(dc, oldPen);
+                DeleteObject(pen);
+                const int sx = std::max(0, std::min(state->cursor.x,state->width-1));
+                const int sy = std::max(0, std::min(state->cursor.y,state->height-1));
+                const size_t pos = (static_cast<size_t>(sy)*state->width+sx)*4;
+                wchar_t colorText[48]{};
+                swprintf_s(colorText,L"#%02X%02X%02X",state->pixels[pos+2],state->pixels[pos+1],state->pixels[pos]);
+                RECT textRect{x0,y0+loupe+5,x0+loupe+80,y0+loupe+31};
+                SetBkMode(dc,TRANSPARENT);
+                SetTextColor(dc,RGB(255,255,255));
+                DrawTextW(dc,colorText,-1,&textRect,DT_LEFT|DT_TOP|DT_NOPREFIX);
+            } else if (!state->selecting) {
+                RECT label{18,18,520,54};
+                SetBkMode(dc,TRANSPARENT);
+                SetTextColor(dc,RGB(255,255,255));
+                DrawTextW(dc,PersonalLabel(L"Drag to select · Enter to save · Esc to cancel",
+                                           L"Выделите область · Enter — сохранить · Esc — отмена"),
+                          -1,&label,DT_LEFT|DT_TOP|DT_NOPREFIX);
+            }
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+        case WM_LBUTTONDOWN:
+            if (state->colorMode) {
+                state->cursor = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                SetCapture(hwnd);
+                return 0;
+            }
+            state->selecting = true;
+            state->start = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            state->cursor = state->start;
+            state->selection = RECT{state->start.x,state->start.y,state->start.x,state->start.y};
+            SetCapture(hwnd);
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        case WM_MOUSEMOVE:
+            state->cursor = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (state->selecting) {
+                state->selection = RECT{
+                    std::min(state->start.x,state->cursor.x),
+                    std::min(state->start.y,state->cursor.y),
+                    std::max(state->start.x,state->cursor.x),
+                    std::max(state->start.y,state->cursor.y)};
+            }
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        case WM_LBUTTONUP:
+            state->cursor = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (state->colorMode) {
+                ReleaseCapture();
+                PersonalColorPickerFinish(hwnd,state);
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (state->selecting) {
+                state->selection = RECT{
+                    std::min(state->start.x,state->cursor.x),
+                    std::min(state->start.y,state->cursor.y),
+                    std::max(state->start.x,state->cursor.x),
+                    std::max(state->start.y,state->cursor.y)};
+                state->selecting = false;
+                ReleaseCapture();
+                if (state->selection.right-state->selection.left >= 4 &&
+                    state->selection.bottom-state->selection.top >= 4) {
+                    PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection);
+                    DestroyWindow(hwnd);
+                } else {
+                    InvalidateRect(hwnd,nullptr,FALSE);
+                }
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (wp == VK_RETURN && !state->colorMode) {
+                if (state->selection.right-state->selection.left >= 4 &&
+                    state->selection.bottom-state->selection.top >= 4) {
+                    PersonalSaveScreenshotPixels(hwnd,state->pixels,state->width,state->height,state->selection);
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            if (wp == VK_RETURN && state->colorMode) {
+                PersonalColorPickerFinish(hwnd,state);
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        case WM_RBUTTONDOWN:
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
+            if (g_screenCaptureOverlay == state) g_screenCaptureOverlay = nullptr;
+            PersonalScreenOverlayRestoreIsland(state);
+            delete state;
+            return DefWindowProcW(hwnd,msg,wp,lp);
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+bool PersonalStartScreenOverlay(HWND owner, bool colorMode) {
+    if (g_screenCaptureOverlay) return false;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = PersonalScreenOverlayProc;
+    wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
+    wc.lpszClassName = kScreenCaptureOverlayClass;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+
+    auto state = std::make_unique<ScreenCaptureOverlayState>();
+    state->colorMode = colorMode;
+    state->screenLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    state->screenTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    RECT virtualRect{state->screenLeft,state->screenTop,
+        state->screenLeft+GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        state->screenTop+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+    state->restoreIsland = g_hwnd && IsWindowVisible(g_hwnd) &&
+        !g_manuallyHidden.load() && !g_autoHiddenParked.load();
+    if (state->restoreIsland) {
+        ShowWindow(g_hwnd,SW_HIDE);
+        DwmFlush();
+    }
+    if (!PersonalCaptureRect(virtualRect,&state->pixels,&state->width,&state->height)) {
+        PersonalScreenOverlayRestoreIsland(state.get());
+        return false;
+    }
+    state->bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    state->bmi.bmiHeader.biWidth = state->width;
+    state->bmi.bmiHeader.biHeight = -state->height;
+    state->bmi.bmiHeader.biPlanes = 1;
+    state->bmi.bmiHeader.biBitCount = 32;
+    state->bmi.bmiHeader.biCompression = BI_RGB;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    state->cursor = POINT{cursor.x-state->screenLeft,cursor.y-state->screenTop};
+
+    ScreenCaptureOverlayState* raw = state.release();
+    g_screenCaptureOverlay = raw;
+    HWND overlay = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,
+        kScreenCaptureOverlayClass,
+        colorMode ? PersonalLabel(L"Color Picker",L"Пипетка") : PersonalLabel(L"Screen Capture",L"Снимок экрана"),
+        WS_POPUP, virtualRect.left,virtualRect.top,
+        virtualRect.right-virtualRect.left,virtualRect.bottom-virtualRect.top,
+        nullptr,nullptr,GetModuleHandleW(nullptr),raw);
+    if (!overlay) {
+        if (g_screenCaptureOverlay == raw) {
+            g_screenCaptureOverlay = nullptr;
+            PersonalScreenOverlayRestoreIsland(raw);
+            delete raw;
+        }
+        return false;
+    }
+    ShowWindow(overlay,SW_SHOW);
+    SetForegroundWindow(overlay);
+    SetFocus(overlay);
+    InvalidateRect(overlay,nullptr,FALSE);
+    (void)owner;
+    return true;
+}
+
+void PersonalStartRegionScreenshot(HWND owner) {
+    if (!PersonalStartScreenOverlay(owner,false)) {
+        MessageBeep(MB_ICONWARNING);
+        PersonalShowToolStatus(PersonalLabel(L"Capture unavailable",L"Захват недоступен"),
+                               PersonalLabel(L"Could not open the selection overlay.",L"Не удалось открыть окно выделения."));
+    }
+}
+
+void PersonalStartColorPicker(HWND owner) {
+    if (!PersonalStartScreenOverlay(owner,true)) {
+        MessageBeep(MB_ICONWARNING);
+        PersonalShowToolStatus(PersonalLabel(L"Color Picker unavailable",L"Пипетка недоступна"),
+                               PersonalLabel(L"Could not open the color picker.",L"Не удалось открыть пипетку."));
+    }
+}
+
+ 
 // Pastes whatever is on the clipboard into the tray: copied files first
 // (as references), otherwise copied text.
 void PasteIntoFileTray(HWND hwnd) {
@@ -25771,6 +26376,30 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 else if(cp.x>=left+w+8) PersonalApplyGameCommand(hwnd,57);
                                 return 0;
                             }
+                        }
+                        if(page==14 && cp.y>=31 && cp.y<=119) {
+                            const float tileW=(right-left-8)*0.5f;
+                            const int row=cp.y>=78?1:0;
+                            const int col=cp.x>=left+tileW+8?1:0;
+                            if(row==0 && col==0) {
+                                PersonalStartRegionScreenshot(hwnd);
+                            } else if(row==0 && col==1) {
+                                HMENU menu=CreatePopupMenu();
+                                if(menu) {
+                                    AppendMenuW(menu,MF_STRING,1,PersonalLabel(L"Active monitor",L"Текущий монитор"));
+                                    AppendMenuW(menu,MF_STRING,2,PersonalLabel(L"All monitors",L"Все мониторы"));
+                                    POINT pt{}; GetCursorPos(&pt);
+                                    const UINT choice=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+                                    DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
+                                    if(choice==1) PersonalCaptureScreen(hwnd,false);
+                                    else if(choice==2) PersonalCaptureScreen(hwnd,true);
+                                }
+                            } else if(row==1 && col==0) {
+                                PersonalStartColorPicker(hwnd);
+                            } else if(row==1 && col==1) {
+                                PersonalCleanClipboardText(hwnd);
+                            }
+                            return 0;
                         }
                         if(page==15) {
                             const float buttonGap=8.0f;
