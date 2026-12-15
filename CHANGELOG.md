@@ -1,3 +1,13 @@
+## Unreleased — next-generation development branch
+
+- Added a persistent native App Shelf, separate from the temporary File Tray.
+- Added local file/application and folder pinning through the Windows Shell file picker.
+- Added launch, remove, reorder, paging, a 12-item cap, and persistence through Windhawk settings.
+- Added direct Explorer file-drop pinning when the App Shelf page is selected; File Tray drag/drop behavior remains separate.
+- Added optional spring-based Cursor Follow for the top-centred island, with a DPI-aware top interaction band and work-area clamping.
+- VPN code and network integration were not changed. The existing VPN-related code is preserved as-is.
+- Windows compilation and runtime validation are still pending.
+
 ## 2.1.0-beta.6
 
 - Added a native Quick Settings dashboard to the C++ / Windhawk island.
