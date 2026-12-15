@@ -25872,9 +25872,9 @@ std::string PersonalZipUtf8(const std::wstring& value) {
     return result;
 }
 
-uint32_t PersonalZipCrc32(const std::vector<BYTE>& data,uint32_t crc=0xFFFFFFFFu) {
-    for(BYTE value:data) {
-        crc^=value;
+uint32_t PersonalZipCrc32(const BYTE* data,size_t length,uint32_t crc=0xFFFFFFFFu) {
+    for(size_t i=0;i<length;++i) {
+        crc^=data[i];
         for(int bit=0;bit<8;++bit) crc=(crc>>1)^(0xEDB88320u & (0u-(crc&1u)));
     }
     return crc;
@@ -26008,7 +26008,7 @@ bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstrin
             DWORD read=0;
             if(!ReadFile(input,buffer.data(),static_cast<DWORD>(buffer.size()),&read,nullptr)) { ok=false; break; }
             if(!read) break;
-            crc=PersonalZipCrc32(std::vector<BYTE>(buffer.begin(),buffer.begin()+read),crc);
+            crc=PersonalZipCrc32(buffer.data(),read,crc);
         }
         crc^=0xFFFFFFFFu;
         if(!ok) { CloseHandle(input); break; }
