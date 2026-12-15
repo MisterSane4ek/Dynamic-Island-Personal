@@ -18320,11 +18320,11 @@ class Renderer {
                     WithAlpha(material_.accent,0.95f*settingsOpacity_),&highlight))&&highlight)
                     target_->DrawRoundedRectangle(D2D1::RoundedRect(card,10.0f,10.0f),highlight.Get(),2.0f);
             }
-            const ID2D1SolidColorBrush* labelBrush=(i==0&&!trayEnabled)?mutedBrush_.Get():textBrush_.Get();
+            ID2D1SolidColorBrush* labelBrush=(i==0&&!trayEnabled)?mutedBrush_.Get():textBrush_.Get();
             if(textFormat_) {
                 target_->DrawTextW(titles[i],static_cast<UINT32>(wcslen(titles[i])),textFormat_.Get(),
                     D2D1::RectF(card.left+8.0f,card.top+12.0f,card.right-8.0f,card.top+34.0f),
-                    const_cast<ID2D1SolidColorBrush*>(labelBrush),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    labelBrush,D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
             if(smallTextFormat_) {
                 target_->DrawTextW(details[i],static_cast<UINT32>(wcslen(details[i])),smallTextFormat_.Get(),
