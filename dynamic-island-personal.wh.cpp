@@ -25802,6 +25802,300 @@ bool ExtractDropText(IDataObject* data, std::wstring* out) {
 
 // Receives drags while they are still hovering, which is what lets the island
 // expand onto the File Tray *before* the drop.
+
+// ── Local file clipboard and ZIP (store-only, standards-compliant ZIP32) ──────
+bool PersonalCopyPathsToClipboard(const std::vector<std::wstring>& paths) {
+    if(paths.empty()) return false;
+    size_t chars=1;
+    for(const auto& path:paths) chars+=path.size()+1;
+    if(chars>(SIZE_MAX-sizeof(DROPFILES))/sizeof(wchar_t)) return false;
+    const size_t bytes=sizeof(DROPFILES)+chars*sizeof(wchar_t);
+    HGLOBAL memory=GlobalAlloc(GMEM_MOVEABLE,bytes);
+    if(!memory) return false;
+    auto* data=static_cast<BYTE*>(GlobalLock(memory));
+    if(!data) { GlobalFree(memory); return false; }
+    DROPFILES header{};
+    header.pFiles=sizeof(DROPFILES);
+    header.fWide=TRUE;
+    memcpy(data,&header,sizeof(header));
+    wchar_t* destination=reinterpret_cast<wchar_t*>(data+sizeof(DROPFILES));
+    for(const auto& path:paths) {
+        memcpy(destination,path.c_str(),(path.size()+1)*sizeof(wchar_t));
+        destination+=path.size()+1;
+    }
+    *destination=L'\0';
+    GlobalUnlock(memory);
+    if(!OpenClipboard(g_hwnd)) { GlobalFree(memory); return false; }
+    EmptyClipboard();
+    const bool copied=SetClipboardData(CF_HDROP,memory)!=nullptr;
+    if(copied) memory=nullptr;
+    CloseClipboard();
+    if(memory) GlobalFree(memory);
+    return copied;
+}
+
+struct PersonalZipSource {
+    std::wstring fullPath;
+    std::wstring relativePath;
+};
+
+void PersonalZipCollectDirectory(const std::wstring& directory,const std::wstring& prefix,
+                                 std::vector<PersonalZipSource>* out,size_t* visited) {
+    if(!out||!visited||out->size()>=2000||*visited>=5000) return;
+    WIN32_FIND_DATAW data{};
+    const std::wstring pattern=directory+L"\\*";
+    HANDLE find=FindFirstFileW(pattern.c_str(),&data);
+    if(find==INVALID_HANDLE_VALUE) return;
+    do {
+        if(wcscmp(data.cFileName,L".")==0||wcscmp(data.cFileName,L"..")==0) continue;
+        if(++(*visited)>5000) break;
+        const std::wstring full=directory+L"\\"+data.cFileName;
+        const std::wstring relative=prefix+data.cFileName;
+        if(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
+            if(!(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+                PersonalZipCollectDirectory(full,relative+L"/",out,visited);
+        } else if(!(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if(out->size()<2000) out->push_back({full,relative});
+        }
+    } while(FindNextFileW(find,&data));
+    FindClose(find);
+}
+
+std::string PersonalZipUtf8(const std::wstring& value) {
+    if(value.empty()) return {};
+    const int needed=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),
+        static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
+    if(needed<=0) return {};
+    std::string result(static_cast<size_t>(needed),'\0');
+    if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),
+        static_cast<int>(value.size()),result.data(),needed,nullptr,nullptr)!=needed) return {};
+    return result;
+}
+
+uint32_t PersonalZipCrc32(const std::vector<BYTE>& data,uint32_t crc=0xFFFFFFFFu) {
+    for(BYTE value:data) {
+        crc^=value;
+        for(int bit=0;bit<8;++bit) crc=(crc>>1)^(0xEDB88320u & (0u-(crc&1u)));
+    }
+    return crc;
+}
+
+bool PersonalZipWrite(HANDLE file,const void* data,size_t bytes) {
+    const BYTE* cursor=static_cast<const BYTE*>(data);
+    while(bytes) {
+        const DWORD chunk=static_cast<DWORD>(std::min<size_t>(bytes,1u<<20));
+        DWORD written=0;
+        if(!WriteFile(file,cursor,chunk,&written,nullptr)||written!=chunk) return false;
+        cursor+=written;
+        bytes-=written;
+    }
+    return true;
+}
+
+#pragma pack(push,1)
+struct PersonalZipLocalHeader {
+    uint32_t signature=0x04034b50;
+    uint16_t versionNeeded=20;
+    uint16_t flags=0x0800;
+    uint16_t method=0;
+    uint16_t modTime=0;
+    uint16_t modDate=0x0021;
+    uint32_t crc=0;
+    uint32_t compressedSize=0;
+    uint32_t uncompressedSize=0;
+    uint16_t nameLength=0;
+    uint16_t extraLength=0;
+};
+struct PersonalZipCentralHeader {
+    uint32_t signature=0x02014b50;
+    uint16_t versionMadeBy=20;
+    uint16_t versionNeeded=20;
+    uint16_t flags=0x0800;
+    uint16_t method=0;
+    uint16_t modTime=0;
+    uint16_t modDate=0x0021;
+    uint32_t crc=0;
+    uint32_t compressedSize=0;
+    uint32_t uncompressedSize=0;
+    uint16_t nameLength=0;
+    uint16_t extraLength=0;
+    uint16_t commentLength=0;
+    uint16_t diskNumber=0;
+    uint16_t internalAttributes=0;
+    uint32_t externalAttributes=0;
+    uint32_t localHeaderOffset=0;
+};
+struct PersonalZipEndRecord {
+    uint32_t signature=0x06054b50;
+    uint16_t diskNumber=0;
+    uint16_t centralDisk=0;
+    uint16_t entriesOnDisk=0;
+    uint16_t totalEntries=0;
+    uint32_t centralSize=0;
+    uint32_t centralOffset=0;
+    uint16_t commentLength=0;
+};
+#pragma pack(pop)
+
+struct PersonalZipCentralEntry {
+    PersonalZipCentralHeader header;
+    std::string name;
+};
+
+bool PersonalCreateZipArchive(const std::vector<std::wstring>& paths,std::wstring* outputPath) {
+    if(paths.empty()||!outputPath) return false;
+    std::vector<PersonalZipSource> sources;
+    size_t visited=0;
+    for(const auto& path:paths) {
+        const DWORD attributes=GetFileAttributesW(path.c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES) continue;
+        if(attributes&FILE_ATTRIBUTE_DIRECTORY) {
+            PersonalZipCollectDirectory(path,BaseNameFromPath(path)+L"/",&sources,&visited);
+        } else {
+            if(sources.size()<2000) sources.push_back({path,BaseNameFromPath(path)});
+        }
+    }
+    if(sources.empty()||sources.size()>65535) return false;
+
+    std::set<std::string> usedNames;
+    std::vector<PersonalZipCentralEntry> central;
+    central.reserve(sources.size());
+    std::wstring parent=paths.front();
+    const size_t slash=parent.find_last_of(L"\\/");
+    parent=slash==std::wstring::npos?L".":parent.substr(0,slash);
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t archiveName[96]{};
+    swprintf_s(archiveName,L"DynamicIsland_%04u%02u%02u_%02u%02u%02u.zip",
+        now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond);
+    std::wstring archivePath=parent+L"\\"+archiveName;
+    for(int suffix=1;GetFileAttributesW(archivePath.c_str())!=INVALID_FILE_ATTRIBUTES&&suffix<1000;++suffix) {
+        wchar_t candidate[120]{};
+        swprintf_s(candidate,L"DynamicIsland_%04u%02u%02u_%02u%02u%02u_%d.zip",
+            now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,suffix);
+        archivePath=parent+L"\\"+candidate;
+    }
+
+    HANDLE archive=CreateFileW(archivePath.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(archive==INVALID_HANDLE_VALUE) return false;
+    bool ok=true;
+    std::vector<BYTE> buffer(64*1024);
+    for(const auto& source:sources) {
+        if(!ok||central.size()>=65535) { ok=false; break; }
+        std::wstring relative=source.relativePath;
+        std::replace(relative.begin(),relative.end(),L'\\',L'/');
+        std::string name=PersonalZipUtf8(relative);
+        if(name.empty()||name.size()>65535) { ok=false; break; }
+        std::string uniqueName=name;
+        for(int suffix=2;usedNames.count(uniqueName)&&suffix<10000;++suffix) {
+            const size_t dot=name.find_last_of('.');
+            uniqueName=(dot==std::string::npos?name:name.substr(0,dot))+
+                "_"+std::to_string(suffix)+(dot==std::string::npos?std::string():name.substr(dot));
+        }
+        if(!usedNames.insert(uniqueName).second) { ok=false; break; }
+
+        HANDLE input=CreateFileW(source.fullPath.c_str(),GENERIC_READ,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+        if(input==INVALID_HANDLE_VALUE) { ok=false; break; }
+        LARGE_INTEGER fileSize{};
+        if(!GetFileSizeEx(input,&fileSize)||fileSize.QuadPart<0||fileSize.QuadPart>0xFFFFFFFFll) {
+            CloseHandle(input); ok=false; break;
+        }
+        uint32_t crc=0xFFFFFFFFu;
+        for(;;) {
+            DWORD read=0;
+            if(!ReadFile(input,buffer.data(),static_cast<DWORD>(buffer.size()),&read,nullptr)) { ok=false; break; }
+            if(!read) break;
+            crc=PersonalZipCrc32(std::vector<BYTE>(buffer.begin(),buffer.begin()+read),crc);
+        }
+        crc^=0xFFFFFFFFu;
+        if(!ok) { CloseHandle(input); break; }
+        LARGE_INTEGER zero{}; SetFilePointerEx(input,zero,nullptr,FILE_BEGIN);
+        FILETIME created{},accessed{},written{},localWritten{};
+        WORD dosTime=0,dosDate=0x0021;
+        if(GetFileTime(input,&created,&accessed,&written)&&FileTimeToLocalFileTime(&written,&localWritten))
+            FileTimeToDosDateTime(&localWritten,&dosDate,&dosTime);
+        LARGE_INTEGER offset{};
+        if(!SetFilePointerEx(archive,zero,&offset,FILE_CURRENT)||offset.QuadPart>0xFFFFFFFFll) {
+            CloseHandle(input); ok=false; break;
+        }
+        PersonalZipLocalHeader local{};
+        local.modTime=dosTime; local.modDate=dosDate; local.crc=crc;
+        local.compressedSize=static_cast<uint32_t>(fileSize.QuadPart);
+        local.uncompressedSize=static_cast<uint32_t>(fileSize.QuadPart);
+        local.nameLength=static_cast<uint16_t>(uniqueName.size());
+        if(!PersonalZipWrite(archive,&local,sizeof(local))||
+           !PersonalZipWrite(archive,uniqueName.data(),uniqueName.size())) {
+            CloseHandle(input); ok=false; break;
+        }
+        for(;;) {
+            DWORD read=0;
+            if(!ReadFile(input,buffer.data(),static_cast<DWORD>(buffer.size()),&read,nullptr)) { ok=false; break; }
+            if(!read) break;
+            if(!PersonalZipWrite(archive,buffer.data(),read)) { ok=false; break; }
+        }
+        CloseHandle(input);
+        if(!ok) break;
+        PersonalZipCentralEntry entry{};
+        entry.name=uniqueName;
+        entry.header.modTime=dosTime;
+        entry.header.modDate=dosDate;
+        entry.header.crc=crc;
+        entry.header.compressedSize=static_cast<uint32_t>(fileSize.QuadPart);
+        entry.header.uncompressedSize=static_cast<uint32_t>(fileSize.QuadPart);
+        entry.header.nameLength=static_cast<uint16_t>(uniqueName.size());
+        entry.header.localHeaderOffset=static_cast<uint32_t>(offset.QuadPart);
+        central.push_back(std::move(entry));
+    }
+
+    LARGE_INTEGER zero{}; LARGE_INTEGER centralStart{};
+    if(ok&&!SetFilePointerEx(archive,zero,&centralStart,FILE_CURRENT)) ok=false;
+    for(const auto& entry:central) {
+        if(!ok) break;
+        if(!PersonalZipWrite(archive,&entry.header,sizeof(entry.header))||
+           !PersonalZipWrite(archive,entry.name.data(),entry.name.size())) ok=false;
+    }
+    LARGE_INTEGER endPosition{};
+    if(ok&&!SetFilePointerEx(archive,zero,&endPosition,FILE_CURRENT)) ok=false;
+    if(ok) {
+        const uint64_t centralSize=static_cast<uint64_t>(endPosition.QuadPart-centralStart.QuadPart);
+        if(centralStart.QuadPart>0xFFFFFFFFll||centralSize>0xFFFFFFFFull||central.size()>65535) ok=false;
+        else {
+            PersonalZipEndRecord end{};
+            end.entriesOnDisk=static_cast<uint16_t>(central.size());
+            end.totalEntries=static_cast<uint16_t>(central.size());
+            end.centralOffset=static_cast<uint32_t>(centralStart.QuadPart);
+            end.centralSize=static_cast<uint32_t>(centralSize);
+            ok=PersonalZipWrite(archive,&end,sizeof(end));
+        }
+    }
+    if(ok) ok=FlushFileBuffers(archive)!=FALSE;
+    CloseHandle(archive);
+    if(!ok) {
+        DeleteFileW(archivePath.c_str());
+        return false;
+    }
+    *outputPath=archivePath;
+    return true;
+}
+
+void PersonalQueueZipArchive(std::vector<std::wstring> paths) {
+    const bool started=StartBackground([paths=std::move(paths)]() mutable {
+        std::wstring archivePath;
+        if(PersonalCreateZipArchive(paths,&archivePath)) {
+            PersonalShowToolStatus(PersonalLabel(L"ZIP archive created",L"ZIP-архив создан"),
+                archivePath+L" · store mode, originals unchanged");
+        } else {
+            PersonalShowToolStatus(PersonalLabel(L"ZIP creation failed",L"Не удалось создать ZIP"),
+                PersonalLabel(L"One or more files could not be read or the archive exceeded ZIP32 limits.",L"Не удалось прочитать файлы или превышены ограничения ZIP32."));
+        }
+    });
+    if(!started) PersonalShowToolStatus(PersonalLabel(L"ZIP unavailable",L"ZIP недоступен"),
+        PersonalLabel(L"Background worker could not be started.",L"Не удалось запустить фоновую задачу."));
+}
+
 class TrayDropTarget final : public IDropTarget {
    public:
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
