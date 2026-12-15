@@ -24548,26 +24548,28 @@ void AddTextToFileTray(const std::wstring& rawText) {
     }
 }
 
-void CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
-    if (text.empty() || !OpenClipboard(hwnd)) {
-        return;
-    }
-    EmptyClipboard();
+bool CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
+    if (text.empty()) return false;
     const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (mem) {
-        void* dst = GlobalLock(mem);
-        if (dst) {
-            memcpy(dst, text.c_str(), bytes);
-            GlobalUnlock(mem);
-            if (!SetClipboardData(CF_UNICODETEXT, mem)) {
-                GlobalFree(mem);
-            }
-        } else {
-            GlobalFree(mem);
-        }
+    if (!mem) return false;
+    void* dst = GlobalLock(mem);
+    if (!dst) {
+        GlobalFree(mem);
+        return false;
     }
+    memcpy(dst, text.c_str(), bytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(hwnd)) {
+        GlobalFree(mem);
+        return false;
+    }
+    EmptyClipboard();
+    const bool copied = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+    if (copied) mem = nullptr;  // ownership transferred to the clipboard
     CloseClipboard();
+    if (mem) GlobalFree(mem);
+    return copied;
 }
 
 
@@ -24685,41 +24687,42 @@ bool PersonalSavePng(const std::wstring& path, int width, int height,
 bool PersonalCopyDibToClipboard(HWND owner, int width, int height,
                                 const std::vector<BYTE>& pixels) {
     if (width <= 0 || height <= 0 ||
-        pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4 ||
-        !OpenClipboard(owner)) return false;
-    EmptyClipboard();
+        pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4) return false;
     const size_t imageBytes = pixels.size();
     const size_t totalBytes = sizeof(BITMAPINFOHEADER) + imageBytes;
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
-    bool ok = false;
-    if (memory) {
-        auto* destination = static_cast<BYTE*>(GlobalLock(memory));
-        if (destination) {
-            BITMAPINFOHEADER header{};
-            header.biSize = sizeof(BITMAPINFOHEADER);
-            header.biWidth = width;
-            header.biHeight = height;  // CF_DIB is bottom-up; convert rows below.
-            header.biPlanes = 1;
-            header.biBitCount = 32;
-            header.biCompression = BI_RGB;
-            header.biSizeImage = static_cast<DWORD>(imageBytes);
-            memcpy(destination, &header, sizeof(header));
-            BYTE* output = destination + sizeof(header);
-            const size_t stride = static_cast<size_t>(width) * 4;
-            for (int y = 0; y < height; ++y) {
-                memcpy(output + static_cast<size_t>(height - 1 - y) * stride,
-                       pixels.data() + static_cast<size_t>(y) * stride, stride);
-            }
-            GlobalUnlock(memory);
-            if (SetClipboardData(CF_DIB, memory)) {
-                ok = true;
-                memory = nullptr;
-            }
-        }
-        if (memory) GlobalFree(memory);
+    if (!memory) return false;
+    auto* destination = static_cast<BYTE*>(GlobalLock(memory));
+    if (!destination) {
+        GlobalFree(memory);
+        return false;
     }
+    BITMAPINFOHEADER header{};
+    header.biSize = sizeof(BITMAPINFOHEADER);
+    header.biWidth = width;
+    header.biHeight = height;  // CF_DIB is bottom-up; convert rows below.
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    header.biCompression = BI_RGB;
+    header.biSizeImage = static_cast<DWORD>(imageBytes);
+    memcpy(destination, &header, sizeof(header));
+    BYTE* output = destination + sizeof(header);
+    const size_t stride = static_cast<size_t>(width) * 4;
+    for (int y = 0; y < height; ++y) {
+        memcpy(output + static_cast<size_t>(height - 1 - y) * stride,
+               pixels.data() + static_cast<size_t>(y) * stride, stride);
+    }
+    GlobalUnlock(memory);
+    if (!OpenClipboard(owner)) {
+        GlobalFree(memory);
+        return false;
+    }
+    EmptyClipboard();
+    const bool copied = SetClipboardData(CF_DIB, memory) != nullptr;
+    if (copied) memory = nullptr;
     CloseClipboard();
-    return ok;
+    if (memory) GlobalFree(memory);
+    return copied;
 }
 
 std::wstring PersonalScreenshotFolder() {
@@ -24869,7 +24872,11 @@ void PersonalCleanClipboardText(HWND owner) {
         MessageBeep(MB_ICONWARNING);
         return;
     }
-    CopyTextToClipboard(owner, clean);
+    if(!CopyTextToClipboard(owner,clean)) {
+        PersonalShowToolStatus(PersonalLabel(L"Clipboard unavailable",L"Буфер обмена недоступен"),
+            PersonalLabel(L"Text was cleaned but Windows did not accept the clipboard update.",L"Текст очищен, но Windows не приняла обновление буфера обмена."));
+        return;
+    }
     PersonalShowToolStatus(PersonalLabel(L"Text cleaned", L"Текст очищен"),
                            std::to_wstring(clean.size()) + L" characters · copied to clipboard");
 }
@@ -24953,9 +24960,9 @@ void PersonalRunOcr(HWND owner, std::vector<BYTE> pixels, int width, int height)
                     PersonalLabel(L"Try a larger or sharper selection.",L"Попробуйте выбрать область больше или чётче."));
                 return;
             }
-            CopyTextToClipboard(owner,text);
+            const bool copied=CopyTextToClipboard(owner,text);
             PersonalShowToolStatus(PersonalLabel(L"OCR complete",L"OCR завершён"),
-                std::to_wstring(text.size())+L" characters · copied to clipboard");
+                std::to_wstring(text.size())+L" characters"+(copied?L" · copied to clipboard":L" · clipboard unavailable"));
         } catch (const winrt::hresult_error& error) {
             try { winrt::uninit_apartment(); } catch (...) {}
             PersonalShowToolStatus(PersonalLabel(L"OCR failed",L"Ошибка OCR"),
@@ -25032,9 +25039,10 @@ void PersonalColorPickerFinish(HWND owner, ScreenCaptureOverlayState* state) {
     swprintf_s(hex, L"#%02X%02X%02X", red, green, blue);
     swprintf_s(rgb, L"RGB(%d, %d, %d)", red, green, blue);
     swprintf_s(hsl, L"HSL(%.0f, %.0f%%, %.0f%%)", hue, saturation * 100.0, lightness * 100.0);
-    CopyTextToClipboard(owner, hex);
-    PersonalShowToolStatus(PersonalLabel(L"Color copied", L"Цвет скопирован"),
-                           std::wstring(hex) + L" · " + rgb + L" · " + hsl);
+    const bool copied=CopyTextToClipboard(owner,hex);
+    PersonalShowToolStatus(copied?PersonalLabel(L"Color copied",L"Цвет скопирован"):PersonalLabel(L"Color selected",L"Цвет выбран"),
+                           std::wstring(hex) + L" · " + rgb + L" · " + hsl +
+                           (copied?L" · HEX copied":L" · clipboard unavailable"));
 }
 
 void PersonalScreenOverlayRestoreIsland(ScreenCaptureOverlayState* state) {
