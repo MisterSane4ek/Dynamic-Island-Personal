@@ -24744,8 +24744,6 @@ void PersonalScreenOverlayRestoreIsland(ScreenCaptureOverlayState* state) {
     }
 }
 
-bool PersonalStartScreenOverlay(HWND owner, bool colorMode, bool ocrMode);
-
 LRESULT CALLBACK PersonalScreenOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* state = reinterpret_cast<ScreenCaptureOverlayState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
