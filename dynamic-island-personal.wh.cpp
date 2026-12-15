@@ -655,6 +655,9 @@ We love community contributions! To ensure high-quality updates, please follow t
     $name: Quick launch 2 (executable path)
   - App3: "explorer.exe"
     $name: Quick launch 3 (executable path)
+  - AppShelfItems: ""
+    $name: App Shelf data (internal)
+    $description: Internal persistent list of locally pinned files, folders and shortcuts. Managed by the App Shelf page.
   $name: Personal 2.0
 */
 // ==/WindhawkModSettings==
@@ -1272,6 +1275,7 @@ struct Settings {
     bool personalBrowser = true;
     int personalDiskWarning = 90;
     std::array<std::wstring,3> personalApps;
+    std::vector<std::wstring> appShelfItems;
 
     Position position = Position::TopCenter;
     int targetMonitor = 0;
@@ -1905,6 +1909,7 @@ template<class F> bool StartBackground(F&& fn) {
 std::atomic<int> g_personalSection{3};
 std::atomic<bool> g_windowsDarkMode{false};
 std::atomic<int> g_personalClockPage{3}, g_personalSystemPage{2}, g_personalMediaPage{12}, g_personalToolsPage{8};
+std::atomic<int> g_appShelfPage{0};
 std::atomic<bool> g_personalMediaContext{false};
 std::atomic<bool> g_personalCityClock{false};
 std::atomic<unsigned long long> g_personalWeatherRevision{0};
@@ -2187,12 +2192,13 @@ int PersonalGroup(int page) {
         case 5: case 12: return 12;
         case 11: return 11;
         case 13: return 13;
+        case 15: return 15;
         case 4: case 8: return 8;
         default: return 3;
     }
 }
 struct PersonalTabList {
-    std::array<int,7> values{};
+    std::array<int,8> values{};
     size_t count=0;
     void push_back(int v) { if(count<values.size()) values[count++]=v; }
     size_t size() const { return count; }
@@ -2211,6 +2217,7 @@ PersonalTabList PersonalActiveTabs(const Settings& settings, bool mediaContext) 
     }
     tabs.push_back(11);
     tabs.push_back(settings.fileTrayModule && g_personalToolsPage.load()==4?4:8);
+    tabs.push_back(15);  // Persistent App Shelf
     return tabs;
 }
 PersonalTabList PersonalActiveTabs(const Settings& settings) {
@@ -3264,6 +3271,17 @@ void LoadSettings() {
     next.personalBrowser = Wh_GetIntSetting(L"Personal.BrowserPassThrough") != 0;
     next.personalDiskWarning = ClampInt(Wh_GetIntSetting(L"Personal.DiskWarning"), 0, 100);
     for (int i=0;i<3;++i) next.personalApps[i] = GetStringSettingCopy((L"Personal.App" + std::to_wstring(i+1)).c_str());
+    {
+        const std::wstring encoded = GetStringSettingCopy(L"Personal.AppShelfItems");
+        size_t begin = 0;
+        while (begin < encoded.size() && next.appShelfItems.size() < 12) {
+            const size_t end = encoded.find(L'\n', begin);
+            std::wstring item = encoded.substr(begin, end == std::wstring::npos ? std::wstring::npos : end - begin);
+            if (!item.empty() && item.find(L'\r') == std::wstring::npos) next.appShelfItems.push_back(std::move(item));
+            if (end == std::wstring::npos) break;
+            begin = end + 1;
+        }
+    }
 
     const std::wstring position = GetStringSettingCopy(L"Appearance.Position");
     if (EqualsNoCase(position, L"top-left")) {
@@ -13066,6 +13084,129 @@ void ShowMediaSourcePopup(HWND hwnd, POINT screenPoint) {
 }
 
 void PersonalToolsMenu(HWND hwnd, int section=0);
+
+// ── Persistent App Shelf ──────────────────────────────────────────────────────
+// App Shelf is deliberately separate from File Tray: these are persistent
+// references to local files/folders/shortcuts, never copied or moved.
+constexpr size_t kPersonalAppShelfLimit = 12;
+constexpr int kPersonalAppShelfRowsPerPage = 4;
+constexpr float kPersonalAppShelfRowTop = 76.0f;
+constexpr float kPersonalAppShelfRowHeight = 27.0f;
+
+void PersonalAppShelfSave(const std::vector<std::wstring>& items) {
+    std::wstring encoded;
+    for (const auto& item : items) {
+        if (item.empty() || item.find_first_of(L"\r\n") != std::wstring::npos) continue;
+        if (!encoded.empty()) encoded.push_back(L'\n');
+        encoded += item;
+    }
+    Wh_SetStringValue(L"Personal.AppShelfItems", encoded.c_str());
+    {
+        std::lock_guard lock(g_settingsMutex);
+        g_settings.appShelfItems = items;
+    }
+    const int pageCount = std::max(1, static_cast<int>((items.size() + kPersonalAppShelfRowsPerPage - 1) / kPersonalAppShelfRowsPerPage));
+    g_appShelfPage.store(std::min(g_appShelfPage.load(), pageCount - 1));
+    g_layoutDirty = true;
+}
+
+bool PersonalAppShelfPick(HWND owner, bool folders, std::vector<std::wstring>* selected) {
+    if (!selected) return false;
+    selected->clear();
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitialize = SUCCEEDED(init);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
+
+    ComPtr<IFileOpenDialog> dialog;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_PPV_ARGS(&dialog));
+    if (SUCCEEDED(hr)) {
+        DWORD options = 0;
+        hr = dialog->GetOptions(&options);
+        if (SUCCEEDED(hr)) {
+            options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            if (folders) {
+                options |= FOS_PICKFOLDERS;
+                options &= ~FOS_ALLOWMULTISELECT;
+                dialog->SetTitle(PersonalLabel(L"Add folders to App Shelf", L"Добавить папки на полку"));
+            } else {
+                options |= FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
+                dialog->SetTitle(PersonalLabel(L"Add files or applications to App Shelf", L"Добавить файлы или приложения на полку"));
+            }
+            hr = dialog->SetOptions(options);
+        }
+        if (SUCCEEDED(hr)) hr = dialog->Show(owner);
+        if (SUCCEEDED(hr)) {
+            ComPtr<IShellItemArray> results;
+            hr = dialog->GetResults(&results);
+            if (SUCCEEDED(hr)) {
+                DWORD count = 0;
+                hr = results->GetCount(&count);
+                if (SUCCEEDED(hr)) {
+                    for (DWORD i = 0; i < count; ++i) {
+                        ComPtr<IShellItem> item;
+                        if (FAILED(results->GetItemAt(i, &item))) continue;
+                        PWSTR path = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                            selected->emplace_back(path);
+                            CoTaskMemFree(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (uninitialize) CoUninitialize();
+    return SUCCEEDED(hr) && !selected->empty();
+}
+
+void PersonalAppShelfAdd(HWND owner, bool folders) {
+    std::vector<std::wstring> selected;
+    if (!PersonalAppShelfPick(owner, folders, &selected)) return;
+    auto items = GetSettingsCopy().appShelfItems;
+    for (const auto& path : selected) {
+        if (items.size() >= kPersonalAppShelfLimit) break;
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        const bool duplicate = std::any_of(items.begin(), items.end(), [&](const std::wstring& existing) {
+            return CompareStringOrdinal(existing.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL;
+        });
+        if (!duplicate) items.push_back(path);
+    }
+    PersonalAppShelfSave(items);
+}
+
+void PersonalAppShelfLaunch(const std::wstring& path) {
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpFile = path.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&info)) {
+        Wh_Log(L"App Shelf: ShellExecuteExW failed for a pinned item (error %lu).", GetLastError());
+        MessageBeep(MB_ICONWARNING);
+    }
+}
+
+void PersonalAppShelfRemove(size_t index) {
+    auto items = GetSettingsCopy().appShelfItems;
+    if (index >= items.size()) return;
+    items.erase(items.begin() + static_cast<std::ptrdiff_t>(index));
+    PersonalAppShelfSave(items);
+}
+
+void PersonalAppShelfMove(size_t index, int direction) {
+    auto items = GetSettingsCopy().appShelfItems;
+    if (index >= items.size()) return;
+    const auto target = static_cast<std::ptrdiff_t>(index) + direction;
+    if (target < 0 || target >= static_cast<std::ptrdiff_t>(items.size())) return;
+    std::swap(items[index], items[static_cast<size_t>(target)]);
+    PersonalAppShelfSave(items);
+}
+
 void PersonalOpenPage(int page, bool mediaActive, const Settings& settings) {
     const int group=PersonalGroup(page);
     if((group==7&&!settings.weather)||(group==2&&!settings.hardwareMonitorModule)||
@@ -13123,8 +13264,8 @@ static void PersonalDismissSurface(HWND hwnd, bool gameStrip) {
     g_layoutDirty = true;
 }
 void AppendPersonalPages(HMENU menu,bool mediaActive,const Settings& settings) {
-    const int pages[]={3,0,7,2,6,10,12,5,11,8,4,13};
-    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы"),PersonalLabel(L"Quick Settings",L"Быстрые настройки")};
+    const int pages[]={3,0,7,2,6,10,12,5,11,8,4,13,15};
+    const wchar_t* names[]={PersonalLabel(L"Clock",L"Часы"),PersonalLabel(L"Calendar",L"Календарь"),PersonalLabel(L"Weather",L"Погода"),PersonalLabel(L"System",L"Система"),PersonalLabel(L"Network",L"Сеть"),PersonalLabel(L"Disks",L"Диски"),PersonalLabel(L"Media",L"Медиа"),PersonalLabel(L"Lyrics",L"Текст песни"),PersonalLabel(L"Gaming",L"Игры"),PersonalLabel(L"Tools",L"Инструменты"),PersonalLabel(L"File Tray",L"Файлы"),PersonalLabel(L"Quick Settings",L"Быстрые настройки"),PersonalLabel(L"App Shelf",L"Полка приложений")};
     for(size_t i=0;i<ARRAYSIZE(pages);++i) {
         const int page=pages[i],group=PersonalGroup(page);
         if((group==7&&!settings.weather)||(group==2&&!settings.hardwareMonitorModule)||
@@ -13139,7 +13280,7 @@ void PersonalPagesMenu(HWND hwnd,bool mediaActive) {
     POINT pt{}; GetCursorPos(&pt);
     const UINT cmd=PersonalTrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(menu); PostMessageW(hwnd,WM_NULL,0,0);
-    if(cmd>=5100 && cmd<=5113) PersonalOpenPage(static_cast<int>(cmd-5100),mediaActive,settings);
+    if(cmd>=5100 && cmd<=5115) PersonalOpenPage(static_cast<int>(cmd-5100),mediaActive,settings);
 }
 void PersonalWeatherMenu(HWND hwnd);
 void PersonalApplyGameCommand(HWND hwnd,UINT cmd);
@@ -13344,7 +13485,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         return;
     }
 
-    if (cmd>=5100 && cmd<=5113) { PersonalOpenPage(static_cast<int>(cmd-5100),personalMedia,personalSettings); return; }
+    if (cmd>=5100 && cmd<=5115) { PersonalOpenPage(static_cast<int>(cmd-5100),personalMedia,personalSettings); return; }
     if (cmd==5008) { PersonalToolsMenu(hwnd); return; }
     if (cmd==5009) { PersonalToolsMenu(hwnd,5); return; }
     if (cmd==5010) { PersonalToolsMenu(hwnd,6); return; }
@@ -17354,6 +17495,39 @@ class Renderer {
             button(left,top+114,w,PersonalLabel(L"Overlay",L"Оверлей"),overlay);
             button(left+w+8,top+114,w,PersonalLabel(L"Hide fullscreen",L"Скрыть в игре"),settings.autoHideFullscreen);
             line(PersonalLabel(L"Click the overlay to exit",L"Нажми на оверлей для выхода"),left,top+151,right-left);
+        } else if(page==15) {
+            line(PersonalLabel(L"App Shelf",L"Полка приложений"),left,top+5,right-left,true);
+            const float buttonGap = 8.0f;
+            const float buttonWidth = (right-left-buttonGap)*0.5f;
+            DrawCard(D2D1::RectF(left,top+30,left+buttonWidth,top+63),9.0f,true);
+            DrawCard(D2D1::RectF(left+buttonWidth+buttonGap,top+30,right,top+63),9.0f,true);
+            line(PersonalLabel(L"+ Add file / app",L"+ Файл / приложение"),left+9,top+37,buttonWidth-18,true);
+            line(PersonalLabel(L"+ Add folder",L"+ Папка"),left+buttonWidth+buttonGap+9,top+37,buttonWidth-18,true);
+            const int itemCount = static_cast<int>(settings.appShelfItems.size());
+            const int pageCount = std::max(1,(itemCount+kPersonalAppShelfRowsPerPage-1)/kPersonalAppShelfRowsPerPage);
+            const int shelfPage = ClampInt(g_appShelfPage.load(),0,pageCount-1);
+            for(int row=0;row<kPersonalAppShelfRowsPerPage;++row) {
+                const int index=shelfPage*kPersonalAppShelfRowsPerPage+row;
+                const float y=top+kPersonalAppShelfRowTop+row*kPersonalAppShelfRowHeight;
+                const bool present=index<itemCount;
+                DrawCard(D2D1::RectF(left,y,right,y+23.0f),7.0f,present);
+                if(present) {
+                    const std::wstring name=BaseNameFromPath(settings.appShelfItems[static_cast<size_t>(index)]);
+                    line(name,left+8,y+4,right-left-100,true);
+                    line(L"↑",right-76,y+4,18,true);
+                    line(L"↓",right-51,y+4,18,true);
+                    line(L"×",right-27,y+4,18,true);
+                } else {
+                    line(PersonalLabel(L"Drop or add a local file or folder",L"Добавьте локальный файл или папку"),left+8,y+4,right-left-16);
+                }
+            }
+            line(std::to_wstring(shelfPage+1)+L" / "+std::to_wstring(pageCount)+L"   ·   "+
+                 std::to_wstring(itemCount)+L"/"+std::to_wstring(kPersonalAppShelfLimit),
+                 left+8,top+190,right-left-70);
+            if(pageCount>1) {
+                line(L"‹",right-50,top+187,18,true);
+                line(L"›",right-24,top+187,18,true);
+            }
         } else if(page==13) {
             line(PersonalLabel(L"Quick Settings",L"Быстрые настройки"),left,top+5,right-left,true);
             const float tileW=(right-left-8)*0.5f;
@@ -25553,6 +25727,36 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 else if(cp.x>=left+w+8) PersonalApplyGameCommand(hwnd,57);
                                 return 0;
                             }
+                        }
+                        if(page==15) {
+                            const float buttonGap=8.0f;
+                            const float buttonWidth=(right-left-buttonGap)*0.5f;
+                            if(cp.y>=30 && cp.y<=63) {
+                                PersonalAppShelfAdd(hwnd,cp.x>=left+buttonWidth+buttonGap);
+                                return 0;
+                            }
+                            const auto shelfItems=settings.appShelfItems;
+                            const int itemCount=static_cast<int>(shelfItems.size());
+                            const int pageCount=std::max(1,(itemCount+kPersonalAppShelfRowsPerPage-1)/kPersonalAppShelfRowsPerPage);
+                            const int shelfPage=ClampInt(g_appShelfPage.load(),0,pageCount-1);
+                            if(cp.y>=kPersonalAppShelfRowTop && cp.y<kPersonalAppShelfRowTop+kPersonalAppShelfRowsPerPage*kPersonalAppShelfRowHeight) {
+                                const int row=ClampInt(static_cast<int>((cp.y-kPersonalAppShelfRowTop)/kPersonalAppShelfRowHeight),0,kPersonalAppShelfRowsPerPage-1);
+                                const size_t index=static_cast<size_t>(shelfPage*kPersonalAppShelfRowsPerPage+row);
+                                if(index<shelfItems.size()) {
+                                    if(cp.x>=right-82 && cp.x<right-56) PersonalAppShelfMove(index,-1);
+                                    else if(cp.x>=right-56 && cp.x<right-31) PersonalAppShelfMove(index,1);
+                                    else if(cp.x>=right-31) PersonalAppShelfRemove(index);
+                                    else PersonalAppShelfLaunch(shelfItems[index]);
+                                }
+                                return 0;
+                            }
+                            if(cp.y>=184 && cp.y<=207 && pageCount>1) {
+                                if(cp.x>=right-58 && cp.x<right-31) g_appShelfPage.store(std::max(0,shelfPage-1));
+                                else if(cp.x>=right-31) g_appShelfPage.store(std::min(pageCount-1,shelfPage+1));
+                                g_layoutDirty=true;
+                                return 0;
+                            }
+                            return 0;
                         }
                         if(page==13 && cp.y>=29 && cp.y<=173) {
                             const float tileW=(right-left-8)*0.5f;
