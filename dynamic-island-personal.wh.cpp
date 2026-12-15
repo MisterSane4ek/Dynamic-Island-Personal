@@ -1966,6 +1966,7 @@ std::atomic<int> g_fileTrayScroll{0};           // index of the first visible ro
 std::atomic<bool> g_fileTrayPagerOn{true};      // Modules.FileTrayNavigation: pager shown
 std::atomic<bool> g_fileTrayWheelOn{false};     // Modules.FileTrayNavigation: wheel scroll + scrollbar
 std::atomic<bool> g_trayDragOver{false};      // a file drag from outside is hovering the island
+std::atomic<bool> g_appShelfDragOver{false};   // a real file drag is targeting the persistent App Shelf
 std::atomic<bool> g_trayInternalDrag{false};  // a drag that started from the tray itself is running
 std::atomic<int> g_tabEdgeBump{0};            // +1 / -1: wheel or swipe pushed past the last / first tab
 std::atomic<double> g_tabLastPaintAt{0.0};    // last time the tab view painted a moving frame
@@ -13100,7 +13101,11 @@ void PersonalAppShelfSave(const std::vector<std::wstring>& items) {
         if (!encoded.empty()) encoded.push_back(L'\n');
         encoded += item;
     }
-    Wh_SetStringValue(L"Personal.AppShelfItems", encoded.c_str());
+    if (!Wh_SetStringValue(L"Personal.AppShelfItems", encoded.c_str())) {
+        Wh_Log(L"App Shelf: could not persist the pinned item list.");
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
     {
         std::lock_guard lock(g_settingsMutex);
         g_settings.appShelfItems = items;
@@ -13160,19 +13165,22 @@ bool PersonalAppShelfPick(HWND owner, bool folders, std::vector<std::wstring>* s
     return SUCCEEDED(hr) && !selected->empty();
 }
 
-void PersonalAppShelfAdd(HWND owner, bool folders) {
-    std::vector<std::wstring> selected;
-    if (!PersonalAppShelfPick(owner, folders, &selected)) return;
+void PersonalAppShelfAddPaths(const std::vector<std::wstring>& paths) {
     auto items = GetSettingsCopy().appShelfItems;
-    for (const auto& path : selected) {
+    for (const auto& path : paths) {
         if (items.size() >= kPersonalAppShelfLimit) break;
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         const bool duplicate = std::any_of(items.begin(), items.end(), [&](const std::wstring& existing) {
             return CompareStringOrdinal(existing.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL;
         });
         if (!duplicate) items.push_back(path);
     }
     PersonalAppShelfSave(items);
+}
+
+void PersonalAppShelfAdd(HWND owner, bool folders) {
+    std::vector<std::wstring> selected;
+    if (PersonalAppShelfPick(owner, folders, &selected)) PersonalAppShelfAddPaths(selected);
 }
 
 void PersonalAppShelfLaunch(const std::wstring& path) {
@@ -17501,6 +17509,10 @@ class Renderer {
             const float buttonWidth = (right-left-buttonGap)*0.5f;
             DrawCard(D2D1::RectF(left,top+30,left+buttonWidth,top+63),9.0f,true);
             DrawCard(D2D1::RectF(left+buttonWidth+buttonGap,top+30,right,top+63),9.0f,true);
+            if(g_appShelfDragOver.load()) {
+                DrawCard(D2D1::RectF(left,top+68,right,top+184),10.0f,true);
+                line(PersonalLabel(L"Drop to pin permanently",L"Отпустите, чтобы закрепить"),left+9,top+69,right-left-18,true);
+            }
             line(PersonalLabel(L"+ Add file / app",L"+ Файл / приложение"),left+9,top+37,buttonWidth-18,true);
             line(PersonalLabel(L"+ Add folder",L"+ Папка"),left+buttonWidth+buttonGap+9,top+37,buttonWidth-18,true);
             const int itemCount = static_cast<int>(settings.appShelfItems.size());
@@ -24541,15 +24553,25 @@ class TrayDropTarget final : public IDropTarget {
     STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
         accept_ = false;
         realFiles_ = false;
-        if (!g_trayInternalDrag.load() && TrayModuleEnabled() && data) {
-            // Explorer files, browser images (virtual files), links and text.
-            accept_ = TrayDataAcceptable(data, &realFiles_);
+        appShelfDrop_ = false;
+        if (!g_trayInternalDrag.load() && data) {
+            // Explorer files can target App Shelf while it is selected. Browser
+            // virtual files, links and text continue to use File Tray only.
+            const bool acceptable = TrayDataAcceptable(data, &realFiles_);
+            const bool appShelfSelected = PersonalCurrentPage(GetSettingsCopy()) == 15;
+            appShelfDrop_ = acceptable && realFiles_ && appShelfSelected;
+            accept_ = acceptable && (appShelfDrop_ || TrayModuleEnabled());
         }
 
         if (accept_) {
-            PersonalSelectPage(4,false);
-            tab_ = FileTrayTabIndex(GetSettingsCopy());
-            g_trayDragOver = true;
+            if(appShelfDrop_) {
+                PersonalSelectPage(15,false);
+                g_appShelfDragOver = true;
+            } else {
+                PersonalSelectPage(4,false);
+                tab_ = FileTrayTabIndex(GetSettingsCopy());
+                g_trayDragOver = true;
+            }
             g_clickExpanded = true;
             g_layoutDirty = true;
             TriggerNudge();
@@ -24561,7 +24583,7 @@ class TrayDropTarget final : public IDropTarget {
     }
 
     STDMETHODIMP DragOver(DWORD, POINTL, DWORD* effect) override {
-        if (accept_ && tab_ >= 0) {
+        if (accept_ && !appShelfDrop_ && tab_ >= 0) {
             if(g_personalSection.load()!=8 || g_personalToolsPage.load()!=4) PersonalSelectPage(4,false);
         }
         if (effect) {
@@ -24574,6 +24596,8 @@ class TrayDropTarget final : public IDropTarget {
         accept_ = false;
         realFiles_ = false;
         g_trayDragOver = false;
+        g_appShelfDragOver = false;
+        appShelfDrop_ = false;
         g_layoutDirty = true;
         return S_OK;
     }
@@ -24597,13 +24621,17 @@ class TrayDropTarget final : public IDropTarget {
         accept_ = false;
 
         if (gotFiles || gotText) {
-            if (gotFiles) {
+            if (gotFiles && appShelfDrop_) {
+                PersonalAppShelfAddPaths(paths);
+                PersonalSelectPage(15);
+            } else if (gotFiles) {
                 AddPathsToFileTray(paths);
+                if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
             } else {
                 AddTextToFileTray(text);
                 SaveFileTray();
+                if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
             }
-            if(GetSettingsCopy().fileTrayModule) PersonalSelectPage(4);
             g_clickExpanded = true;
             g_layoutDirty = true;
             TriggerNudge();
@@ -24613,6 +24641,8 @@ class TrayDropTarget final : public IDropTarget {
         }
         realFiles_ = false;
         g_trayDragOver = false;
+        g_appShelfDragOver = false;
+        appShelfDrop_ = false;
         return S_OK;
     }
 
@@ -24626,6 +24656,7 @@ class TrayDropTarget final : public IDropTarget {
     std::atomic<LONG> refs_{1};
     bool accept_ = false;
     bool realFiles_ = false;
+    bool appShelfDrop_ = false;
     int tab_ = -1;
 };
 
