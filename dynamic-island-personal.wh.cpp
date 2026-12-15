@@ -170,6 +170,9 @@ We love community contributions! To ensure high-quality updates, please follow t
   - BorderMergedMode: false
     $name: Border-Merged Mode
     $description: Attach the island flush to the top edge of the monitor without a floating gap.
+  - CursorFollow: false
+    $name: Cursor Follow
+    $description: Smoothly follow the cursor horizontally while it is in the upper 160 px of the active monitor. The island springs back to its normal anchor when the pointer leaves the top interaction band. Applies only to Top Center and is independent of Follow Mouse monitor selection.
   - ShapeStyle: default
     $name: Island Shape Style
     $description: Change the overall shape of the island (Pill, Windows 11, or macOS Notch).
@@ -1360,6 +1363,7 @@ struct Settings {
     int autoHideIdleSeconds = 0;
     bool autoHideFullscreen = true;
     bool borderMergedMode = false;
+    bool cursorFollow = false;
     bool unhideOnHover = true;
     bool alwaysOnTop = true;
     bool expandOnHover = true;
@@ -3862,6 +3866,7 @@ void LoadSettings() {
     }
 
     next.borderMergedMode = Wh_GetIntSetting(L"Appearance.BorderMergedMode") != 0;
+    next.cursorFollow = Wh_GetIntSetting(L"Appearance.CursorFollow") != 0;
     next.autoHideFullscreen = Wh_GetIntSetting(L"Behavior.AutoHideFullscreen") != 0;
     next.autoHideFullscreen = Wh_GetIntValue(L"PersonalFullscreenOverride",next.autoHideFullscreen?1:0)!=0;
     next.hardwareMonitorModule = Wh_GetIntSetting(L"Modules.HardwareMonitorModule") != 0;
@@ -4586,6 +4591,8 @@ static std::atomic<int> g_dragX{0}, g_dragY{0};
 static bool g_islandDragging = false;
 static POINT g_dragStart = {};
 static int g_dragBaseX = 0, g_dragBaseY = 0;
+// Render-thread-owned displacement; not persisted because it is a transient interaction.
+static float g_cursorFollowOffset = 0.0f;
 static void SavePersonalPosition() {
     Wh_SetIntValue(L"PersonalDragX", g_dragX);
     Wh_SetIntValue(L"PersonalDragY", g_dragY);
@@ -4658,6 +4665,12 @@ StageLayout ComputeStageLayout(const Settings& settings, float pillW, float pill
     if (g_dragX || g_dragY || g_islandDragging) {
         s.origin.x += g_dragX;
         s.origin.y += g_dragY;
+        ClampPersonalOrigin(s.origin, work, s.pillLeft, s.pillTop, pillW, pillH);
+    }
+    // Cursor Follow is separate from the active-monitor "Follow Mouse" setting.
+    // Keep the entire pill inside the selected monitor's work area.
+    if (settings.cursorFollow && settings.position == Position::TopCenter && !g_islandDragging) {
+        s.origin.x += static_cast<int>(std::lround(g_cursorFollowOffset));
         ClampPersonalOrigin(s.origin, work, s.pillLeft, s.pillTop, pillW, pillH);
     }
     return s;
@@ -26273,9 +26286,11 @@ DWORD WINAPI RenderThreadProc(void*) {
     SpringValue heightSpring;
     SpringValue nudgeSpring;
     SpringValue volumeBarSpring;
+    SpringValue cursorFollowSpring;
     widthSpring.Reset((GetSettingsCopy().autoHideIdleSeconds == -1 ? 0.0f : 120.0f) * GetSettingsCopy().sizeScale);
     heightSpring.Reset((GetSettingsCopy().autoHideIdleSeconds == -1 ? 0.0f : 36.0f) * GetSettingsCopy().sizeScale);
     nudgeSpring.Reset(0.0f);
+    cursorFollowSpring.Reset(0.0f);
 
     IslandKind previousPrimary = IslandKind::Idle;
     auto previousFrame = std::chrono::steady_clock::now();
@@ -26518,6 +26533,20 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         POINT cursor = {};
         const bool cursorValid = GetCursorPos(&cursor) != FALSE;
+        HMONITOR cursorFollowMonitor = nullptr;
+        RECT cursorFollowWork{};
+        bool cursorFollowInTopBand = false;
+        if (frameSettings.cursorFollow && frameSettings.position == Position::TopCenter &&
+            cursorValid && !g_islandDragging) {
+            cursorFollowWork = GetAnchorWorkRect(&cursorFollowMonitor);
+            const int workHeight = cursorFollowWork.bottom - cursorFollowWork.top;
+            const float dpiScale = GetMonitorDpiScale(cursorFollowMonitor);
+            const int hotZoneHeight = std::max(96, static_cast<int>(std::lround(160.0f * dpiScale)));
+            cursorFollowInTopBand =
+                cursor.x >= cursorFollowWork.left && cursor.x < cursorFollowWork.right &&
+                cursor.y >= cursorFollowWork.top &&
+                cursor.y < cursorFollowWork.top + std::min(workHeight, hotZoneHeight);
+        }
 
         // Pill rectangle in screen space, from the same layout Render() uses. The window
         // is a big fixed stage now, so its own rect says nothing about where the pill is.
@@ -26877,6 +26906,23 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         nudgeSpring.Step(dt * speed, 280.0f * styleStiffnessMult, 24.0f * styleDampingMult);
 
+        if (cursorFollowInTopBand) {
+            const int workWidth = cursorFollowWork.right - cursorFollowWork.left;
+            const float anchorCenter =
+                (cursorFollowWork.left + cursorFollowWork.right) * 0.5f +
+                static_cast<float>(frameSettings.offsetX + g_dragX.load());
+            const float maxShift = std::max(0.0f, (workWidth - widthSpring.value) * 0.5f - 16.0f);
+            cursorFollowSpring.target = Clamp(static_cast<float>(cursor.x) - anchorCenter,
+                                              -maxShift, maxShift);
+        } else {
+            cursorFollowSpring.target = 0.0f;
+        }
+        cursorFollowSpring.Step(dt * speed, 220.0f * styleStiffnessMult, 30.0f * styleDampingMult);
+        g_cursorFollowOffset = frameSettings.cursorFollow &&
+                               frameSettings.position == Position::TopCenter
+                                   ? cursorFollowSpring.value
+                                   : 0.0f;
+
         // Tracks the live level while the flyout is closed, so opening it doesn't sweep from a stale value.
         if (snapshot.volume.active) {
             volumeBarSpring.target = static_cast<float>(snapshot.volume.percent);
@@ -26921,7 +26967,9 @@ DWORD WINAPI RenderThreadProc(void*) {
         if (std::abs(widthSpring.velocity) > 0.01f || std::abs(widthSpring.target - widthSpring.value) > 0.01f ||
             std::abs(heightSpring.velocity) > 0.01f || std::abs(heightSpring.target - heightSpring.value) > 0.01f ||
             std::abs(nudgeSpring.velocity) > 0.01f || std::abs(nudgeSpring.target - nudgeSpring.value) > 0.01f ||
-            std::abs(volumeBarSpring.velocity) > 0.01f || std::abs(volumeBarSpring.target - volumeBarSpring.value) > 0.01f) {
+            std::abs(volumeBarSpring.velocity) > 0.01f || std::abs(volumeBarSpring.target - volumeBarSpring.value) > 0.01f ||
+            std::abs(cursorFollowSpring.velocity) > 0.01f ||
+            std::abs(cursorFollowSpring.target - cursorFollowSpring.value) > 0.01f) {
             needsRender = true;
         }
 
@@ -26971,6 +27019,9 @@ DWORD WINAPI RenderThreadProc(void*) {
         if (g_layoutDirty.load()) {
             needsRender = true;
         }
+        // Keep the spring responsive while the pointer is in the top interaction band.
+        // Once it leaves, the spring itself requests only the frames needed to settle.
+        if (cursorFollowInTopBand) needsRender = true;
 
         // Hover or pinned state changes visual elements slightly
         static bool prevHover = false;
